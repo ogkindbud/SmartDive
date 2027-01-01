@@ -367,3 +367,82 @@ rl.on("line", (line) => {
   bridge.dispose();
   assert.equal(bridge.running, false);
 });
+
+test("SmartDiveBridge parses skill_state, skill_progress, skill_escalation, and token_usage and tracks skillActive for Esc", () => {
+  const bridge = new SmartDiveBridge();
+  const child = createStubChild();
+  attachStubChild(bridge, child);
+
+  const skillStates = [];
+  const skillProgress = [];
+  const escalations = [];
+  const tokenUsages = [];
+  const statuses = [];
+  bridge.on("skillState", (e) => skillStates.push(e));
+  bridge.on("skillProgress", (e) => skillProgress.push(e));
+  bridge.on("skillEscalation", (e) => escalations.push(e));
+  bridge.on("tokenUsage", (e) => tokenUsages.push(e));
+  bridge.on("status", (e) => statuses.push(e));
+
+  child.stdout.write(
+    JSON.stringify({
+      type: "skill_state",
+      state: "running",
+      skill_id: "wwe-champions",
+      character: "Seth Rollins",
+      cycles: 2,
+      max_cycles: 50,
+    }) + "\n",
+  );
+  assert.equal(bridge.getState().skillActive, true);
+  assert.equal(bridge.getState().skillState, "running");
+  assert.equal(skillStates.at(-1).character, "Seth Rollins");
+
+  child.stdout.write(
+    JSON.stringify({
+      type: "skill_progress",
+      skill_id: "wwe-champions",
+      character: "Seth Rollins",
+      cycles: 3,
+      max_cycles: 50,
+      last_action: "match3:Kx4",
+    }) + "\n",
+  );
+  assert.equal(skillProgress.length, 1);
+  assert.match(statuses.at(-1).message, /Seth Rollins/);
+
+  child.stdout.write(
+    JSON.stringify({
+      type: "skill_escalation",
+      skill_id: "wwe-champions",
+      kind: "guard",
+      reason: "Verification prompt detected — please complete manually",
+    }) + "\n",
+  );
+  assert.equal(escalations.length, 1);
+  assert.equal(escalations[0].kind, "guard");
+  assert.match(statuses.at(-1).message, /Action needed \(guard\)/);
+
+  child.stdout.write(
+    JSON.stringify({
+      type: "token_usage",
+      total_tokens: 4200,
+      prompt_tokens: 3900,
+      response_tokens: 300,
+      cached_tokens: 1000,
+      trigger_tokens: 24000,
+    }) + "\n",
+  );
+  assert.deepEqual(tokenUsages, [
+    {
+      totalTokens: 4200,
+      promptTokens: 3900,
+      responseTokens: 300,
+      cachedTokens: 1000,
+      triggerTokens: 24000,
+    },
+  ]);
+
+  assert.equal(bridge.emergencyStop(), true);
+  assert.equal(bridge.getState().skillActive, false);
+});

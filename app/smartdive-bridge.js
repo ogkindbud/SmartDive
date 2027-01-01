@@ -51,6 +51,10 @@ class SmartDiveBridge extends EventEmitter {
     this.voiceMode = "one_shot";
     this.live = false;
     this.driving = false;
+    this.skillActive = false;
+    this.skillState = "idle";
+    this.lastEscalation = null;
+    this.tokenUsage = null;
     this.audioLevel = 0;
     this.lastStatus = "";
     this.disposed = false;
@@ -129,6 +133,8 @@ class SmartDiveBridge extends EventEmitter {
       this.connected = false;
       this.live = false;
       this.driving = false;
+      this.skillActive = false;
+      this.skillState = "idle";
       this.audioLevel = 0;
       this.voiceState = "offline";
       if (wasDriving) this.emit("pointerDock", {});
@@ -139,6 +145,7 @@ class SmartDiveBridge extends EventEmitter {
       this._emitSidecarError(message);
       this.emit("status", { message });
       this.emit("voiceState", { state: "offline", live: false });
+      this.emit("skillState", { state: "stopped", active: false });
     });
 
     child.on("exit", (code) => {
@@ -152,11 +159,14 @@ class SmartDiveBridge extends EventEmitter {
       this.connected = false;
       this.live = false;
       this.driving = false;
+      this.skillActive = false;
+      this.skillState = "idle";
       this.audioLevel = 0;
       this.voiceState = "offline";
       if (wasDriving) this.emit("pointerDock", {});
       if (!this.disposed) {
         this.emit("voiceState", { state: "offline", live: false });
+        this.emit("skillState", { state: "stopped", active: false });
         const message = code
           ? `SmartDive sidecar offline (exit ${code}).`
           : "SmartDive sidecar offline.";
@@ -318,6 +328,130 @@ class SmartDiveBridge extends EventEmitter {
         this.emit("status", { message });
         break;
       }
+      case "skill_state": {
+        const state =
+          typeof msg.state === "string" && msg.state.trim()
+            ? msg.state.trim().toLowerCase()
+            : "idle";
+        const active =
+          state === "running" || state === "recording" || state === "paused";
+        this.skillState = state;
+        this.skillActive = active;
+        const skillId =
+          typeof msg.skill_id === "string"
+            ? msg.skill_id
+            : typeof msg.skill_name === "string"
+              ? msg.skill_name
+              : "";
+        const payload = {
+          state,
+          active,
+          skillId,
+          character: typeof msg.character === "string" ? msg.character : "",
+          cycles: Number.isFinite(Number(msg.cycles)) ? Number(msg.cycles) : 0,
+          maxCycles: Number.isFinite(Number(msg.max_cycles))
+            ? Number(msg.max_cycles)
+            : 0,
+          reason:
+            typeof msg.pause_reason === "string"
+              ? msg.pause_reason
+              : typeof msg.reason === "string"
+                ? msg.reason
+                : "",
+        };
+        this.emit("skillState", payload);
+        if (state === "recording") {
+          const steps = Number.isFinite(Number(msg.steps)) ? Number(msg.steps) : 0;
+          const message = `Recording ${skillId || "skill"} (${steps} steps)`;
+          this.lastStatus = message;
+          this.emit("status", { message });
+        } else if (state === "running" || state === "paused") {
+          const label = payload.character ? `${skillId} (${payload.character})` : skillId;
+          const message =
+            state === "paused" && payload.reason
+              ? `Paused ${label}: ${payload.reason}`
+              : `Skill ${label}: ${state}`;
+          this.lastStatus = message;
+          this.emit("status", { message });
+        }
+        break;
+      }
+      case "skill_progress": {
+        const skillId = typeof msg.skill_id === "string" ? msg.skill_id : "";
+        const cycles = Number.isFinite(Number(msg.cycles)) ? Number(msg.cycles) : 0;
+        const maxCycles = Number.isFinite(Number(msg.max_cycles))
+          ? Number(msg.max_cycles)
+          : 0;
+        const lastAction =
+          typeof msg.last_action === "string" ? msg.last_action : "";
+        const character =
+          typeof msg.character === "string" ? msg.character : "";
+        this.skillState = "running";
+        this.skillActive = true;
+        const payload = { skillId, character, cycles, maxCycles, lastAction };
+        this.emit("skillProgress", payload);
+        const who = character ? `${skillId} [${character}]` : skillId;
+        const message = `Grinding ${who} · ${cycles}/${maxCycles || "?"} · ${lastAction}`.trim();
+        this.lastStatus = message;
+        this.emit("status", { message });
+        break;
+      }
+      case "skill_escalation": {
+        const skillId = typeof msg.skill_id === "string" ? msg.skill_id : "";
+        const kind = typeof msg.kind === "string" ? msg.kind : "alert";
+        const reason =
+          typeof msg.reason === "string" && msg.reason.trim()
+            ? msg.reason.trim()
+            : "Manual review required.";
+        const payload = { skillId, kind, reason };
+        this.lastEscalation = payload;
+        this.emit("skillEscalation", payload);
+        const message = `Action needed (${kind}): ${reason}`;
+        this.lastStatus = message;
+        this.emit("status", { message });
+        break;
+      }
+      case "skill_saved": {
+        const skillId = typeof msg.skill_id === "string" ? msg.skill_id : "";
+        const payload = {
+          skillId,
+          stateCount: Number.isFinite(Number(msg.state_count))
+            ? Number(msg.state_count)
+            : 0,
+        };
+        this.emit("skillSaved", payload);
+        const message = `Saved skill ${skillId || "skill"} (${payload.stateCount} states)`;
+        this.lastStatus = message;
+        this.emit("status", { message });
+        break;
+      }
+      case "token_usage": {
+        const totalTokens = Number.isFinite(Number(msg.total_tokens))
+          ? Math.max(0, Math.round(Number(msg.total_tokens)))
+          : 0;
+        const promptTokens = Number.isFinite(Number(msg.prompt_tokens))
+          ? Math.max(0, Math.round(Number(msg.prompt_tokens)))
+          : 0;
+        const responseTokens = Number.isFinite(Number(msg.response_tokens))
+          ? Math.max(0, Math.round(Number(msg.response_tokens)))
+          : 0;
+        const cachedTokens = Number.isFinite(Number(msg.cached_tokens))
+          ? Math.max(0, Math.round(Number(msg.cached_tokens)))
+          : 0;
+        const triggerTokens = Number.isFinite(Number(msg.trigger_tokens))
+          ? Math.max(0, Math.round(Number(msg.trigger_tokens)))
+          : 24000;
+        const payload = {
+          totalTokens,
+          promptTokens,
+          responseTokens,
+          cachedTokens,
+          triggerTokens,
+        };
+        this.tokenUsage = payload;
+        this.emit("tokenUsage", payload);
+        break;
+      }
       case "error": {
         const message =
           typeof msg.message === "string" && msg.message.trim()
@@ -420,10 +554,13 @@ class SmartDiveBridge extends EventEmitter {
     const wasDriving = this.driving;
     this.live = false;
     this.driving = false;
+    this.skillActive = false;
+    this.skillState = "stopped";
     this.audioLevel = 0;
     this.voiceState = this.running ? "idle" : "offline";
     if (wasDriving) this.emit("pointerDock", {});
     this.emit("voiceState", { state: this.voiceState, live: false });
+    this.emit("skillState", { state: "stopped", active: false });
     return sent;
   }
 
@@ -446,6 +583,9 @@ class SmartDiveBridge extends EventEmitter {
       voiceMode: this.voiceMode,
       live: this.live,
       driving: this.driving,
+      skillActive: this.skillActive,
+      skillState: this.skillState,
+      tokenUsage: this.tokenUsage,
       audioLevel: this.audioLevel,
       status: this.lastStatus,
     };
@@ -458,6 +598,8 @@ class SmartDiveBridge extends EventEmitter {
     this.connected = false;
     this.live = false;
     this.driving = false;
+    this.skillActive = false;
+    this.skillState = "idle";
     this.audioLevel = 0;
     this.voiceState = "offline";
 

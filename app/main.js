@@ -293,6 +293,7 @@ let bar,
   smartdiveBridge = null,
   smartdiveDriving = false,
   smartdiveLive = false,
+  smartdiveSkillActive = false,
   smartdiveVoiceMode = "one_shot",
   voice = false,
   busy = false,
@@ -338,7 +339,12 @@ function sendSmartDive(payload) {
 }
 function shouldWatchEscape() {
   return (
-    busy || voice || Boolean(numbers?.active) || smartdiveLive || smartdiveDriving
+    busy ||
+    voice ||
+    Boolean(numbers?.active) ||
+    smartdiveLive ||
+    smartdiveDriving ||
+    smartdiveSkillActive
   );
 }
 function syncSmartDiveEscape() {
@@ -356,10 +362,12 @@ function setPointerDriving(driving, force = false) {
 }
 function smartdiveEmergencyStop() {
   smartdiveLive = false;
+  smartdiveSkillActive = false;
   if (smartdiveBridge) {
     smartdiveBridge.emergencyStop();
   } else {
     sendSmartDive({ type: "voiceState", state: "standby", live: false });
+    sendSmartDive({ type: "skillState", state: "stopped", active: false });
   }
   clearOverlay();
   setPointerDriving(false, true);
@@ -1994,7 +2002,8 @@ function watchEscape() {
   if (!globalShortcut.isRegistered("Escape"))
     globalShortcut.register("Escape", () => {
       const now = Date.now();
-      if (smartdiveLive || smartdiveDriving) smartdiveEmergencyStop();
+      if (smartdiveLive || smartdiveDriving || smartdiveSkillActive)
+        smartdiveEmergencyStop();
       if (now - escapeTime < 1000) {
         stop();
         hideBar();
@@ -2791,6 +2800,36 @@ function initSmartDiveBridge() {
 
   bridge.on("status", ({ message }) => {
     sendSmartDive({ type: "status", message });
+  });
+
+  bridge.on("skillState", (payload) => {
+    smartdiveSkillActive = Boolean(payload?.active);
+    sendSmartDive({ type: "skillState", ...payload });
+    syncSmartDiveEscape();
+  });
+
+  bridge.on("skillProgress", (payload) => {
+    smartdiveSkillActive = true;
+    sendSmartDive({ type: "skillProgress", ...payload });
+    syncSmartDiveEscape();
+  });
+
+  bridge.on("skillEscalation", ({ skillId, kind, reason }) => {
+    sendSmartDive({ type: "skillEscalation", skillId, kind, reason });
+    const msg = reason || "Manual review required.";
+    sendSmartDive({ type: "status", message: `Action needed (${kind}): ${msg}` });
+    if (bar && !bar.isDestroyed()) {
+      bar.showInactive?.();
+    }
+    end("notice", {
+      title: tr("Action needed"),
+      text: msg,
+      right: { label: tr("OK"), act: "dismiss" },
+    });
+  });
+
+  bridge.on("tokenUsage", (payload) => {
+    sendSmartDive({ type: "tokenUsage", ...payload });
   });
 
   bridge.on("sidecarError", ({ message }) => {

@@ -36,6 +36,7 @@ let assistantName = "SmartDive",
   drawerOpen = false,
   driving = false,
   smartdiveVoiceLive = false,
+  smartdiveSkillActive = false,
   smartdiveVoiceState = "standby",
   smartdiveVoiceMode = "one_shot",
   audioLevel = 0,
@@ -1113,10 +1114,11 @@ document.onkeydown = (e) => {
       closeDrawer();
       handled = true;
     }
-    if (driving || smartdiveVoiceLive || voice || busy) {
+    if (driving || smartdiveVoiceLive || smartdiveSkillActive || voice || busy) {
       sendSky("smartdiveStop");
       if (voice || busy) sky.send("stop");
       if (smartdiveVoiceLive) setSmartDiveVoice(false, "standby");
+      smartdiveSkillActive = false;
       handled = true;
     }
     if (!handled) sky.send("hide");
@@ -1352,6 +1354,30 @@ function handleSmartDiveEvent(msg) {
     case "transcript":
       setSmartDiveStatus(msg.text ?? msg.transcript ?? "");
       break;
+    case "skillState":
+      smartdiveSkillActive = Boolean(msg.active);
+      break;
+    case "skillProgress":
+      smartdiveSkillActive = true;
+      break;
+    case "skillEscalation": {
+      const alertText = msg.reason
+        ? `Action needed: ${msg.reason}`
+        : "Action needed — please review.";
+      setSmartDiveStatus(alertText);
+      announce(alertText);
+      break;
+    }
+    case "tokenUsage": {
+      const total = Number(msg.totalTokens);
+      const trigger = Number(msg.triggerTokens) || 24000;
+      if (Number.isFinite(total) && total > 0 && universeBtn) {
+        const k = (total / 1000).toFixed(1);
+        const tk = (trigger / 1000).toFixed(0);
+        universeBtn.title = `${assistantName} (${k}k / ${tk}k tokens)`;
+      }
+      break;
+    }
     case "apiKeyRequired":
       if (msg.required) openApiKeyPrompt();
       else closeApiKeyPrompt();

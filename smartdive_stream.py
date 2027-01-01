@@ -1195,6 +1195,12 @@ class DeltaVisionEngine:
         self.canvas_iframe_cooldown_seconds = float(
             config.get("canvas_iframe_cooldown_seconds", 6.0)
         )
+        self.desktop_frame_cooldown_seconds = float(
+            config.get("desktop_frame_cooldown_seconds", 2.0)
+        )
+        self.window_switch_cooldown_seconds = float(
+            config.get("window_switch_cooldown_seconds", 2.0)
+        )
         self.canvas_dhash_threshold = int(config.get("canvas_dhash_threshold", 8))
         self.iframe_interval_seconds = float(config.get("iframe_interval_seconds", 45.0))
         self.jpeg_quality_patch = int(config.get("jpeg_quality_patch", 55))
@@ -1203,6 +1209,7 @@ class DeltaVisionEngine:
         self._baseline_bgr: Optional[np.ndarray] = None
         self._baseline_gray_masked: Optional[np.ndarray] = None
         self._last_iframe_ts: float = 0.0
+        self._last_packet_ts: float = 0.0
         self._last_canvas_dhash: Optional[int] = None
         self._last_hwnd: Optional[int] = None
 
@@ -1216,6 +1223,7 @@ class DeltaVisionEngine:
             self._baseline_bgr = None
             self._baseline_gray_masked = None
             self._last_iframe_ts = 0.0
+            self._last_packet_ts = 0.0
             self._last_canvas_dhash = None
 
     def _resize_frame(self, raw_bgr: np.ndarray) -> np.ndarray:
@@ -1273,6 +1281,7 @@ class DeltaVisionEngine:
             self._baseline_bgr = curr.copy()
             self._baseline_gray_masked = curr_gray_masked
             self._last_iframe_ts = ts
+            self._last_packet_ts = ts
             if callable(compute_dhash):
                 self._last_canvas_dhash = compute_dhash(curr)
             self.iframe_count += 1
@@ -1314,9 +1323,6 @@ class DeltaVisionEngine:
                 uia_element_count is not None and uia_element_count < 3
             )
 
-            if hwnd is not None and hwnd != 0:
-                self._last_hwnd = hwnd
-
             # Fast-path: DXGI confirmed zero desktop change and no hard I-frame trigger
             if dxgi_unchanged and not (no_baseline or window_switched or iframe_due):
                 self.skipped_frames += 1
@@ -1333,6 +1339,9 @@ class DeltaVisionEngine:
                 self._baseline_bgr = curr.copy()
                 self._baseline_gray_masked = curr_gray_masked
                 self._last_iframe_ts = ts
+                self._last_packet_ts = ts
+                if hwnd is not None and hwnd != 0:
+                    self._last_hwnd = hwnd
                 if callable(compute_dhash):
                     self._last_canvas_dhash = compute_dhash(curr)
                 self.iframe_count += 1
@@ -1352,12 +1361,24 @@ class DeltaVisionEngine:
             changed_pixels = int(np.count_nonzero(changed_mask))
             changed_ratio = float(changed_pixels) / float(active_diff.size)
 
-            if window_switched or iframe_due:
-                reason = "window_switched" if window_switched else "iframe_interval"
+            # Rate-limit rapid window switching (and keep _last_hwnd unchanged when throttled so
+            # the settled new window is never dropped after cooldown expires!).
+            if window_switched:
+                min_switch_cd = (
+                    max(self.window_switch_cooldown_seconds, self.canvas_iframe_cooldown_seconds)
+                    if low_uia_canvas
+                    else self.window_switch_cooldown_seconds
+                )
+                if (ts - self._last_packet_ts) < min_switch_cd:
+                    self.skipped_frames += 1
+                    return None
                 jpeg_bytes, encode_ms = self._encode_jpeg(curr, self.jpeg_quality_iframe)
                 self._baseline_bgr = curr.copy()
                 self._baseline_gray_masked = curr_gray_masked
                 self._last_iframe_ts = ts
+                self._last_packet_ts = ts
+                if hwnd is not None and hwnd != 0:
+                    self._last_hwnd = hwnd
                 if callable(compute_dhash):
                     self._last_canvas_dhash = compute_dhash(curr)
                 self.iframe_count += 1
@@ -1366,7 +1387,27 @@ class DeltaVisionEngine:
                     jpeg_bytes=jpeg_bytes,
                     changed_ratio=changed_ratio,
                     encode_ms=encode_ms,
-                    reason=reason,
+                    reason="window_switched",
+                    timestamp=ts,
+                )
+
+            if iframe_due:
+                jpeg_bytes, encode_ms = self._encode_jpeg(curr, self.jpeg_quality_iframe)
+                self._baseline_bgr = curr.copy()
+                self._baseline_gray_masked = curr_gray_masked
+                self._last_iframe_ts = ts
+                self._last_packet_ts = ts
+                if hwnd is not None and hwnd != 0:
+                    self._last_hwnd = hwnd
+                if callable(compute_dhash):
+                    self._last_canvas_dhash = compute_dhash(curr)
+                self.iframe_count += 1
+                return VisionPacket(
+                    kind="iframe",
+                    jpeg_bytes=jpeg_bytes,
+                    changed_ratio=changed_ratio,
+                    encode_ms=encode_ms,
+                    reason="iframe_interval",
                     timestamp=ts,
                 )
 
@@ -1394,6 +1435,9 @@ class DeltaVisionEngine:
                 self._baseline_bgr = curr.copy()
                 self._baseline_gray_masked = curr_gray_masked
                 self._last_iframe_ts = ts
+                self._last_packet_ts = ts
+                if hwnd is not None and hwnd != 0:
+                    self._last_hwnd = hwnd
                 self.iframe_count += 1
                 return VisionPacket(
                     kind="iframe",
@@ -1408,11 +1452,19 @@ class DeltaVisionEngine:
                 self.skipped_frames += 1
                 return None
 
+            # Enforce frame-rate cap on normal desktop windows (e.g. playing video / animated tabs)
+            if (ts - self._last_packet_ts) < self.desktop_frame_cooldown_seconds:
+                self.skipped_frames += 1
+                return None
+
             if changed_ratio > self.max_patch_ratio:
                 jpeg_bytes, encode_ms = self._encode_jpeg(curr, self.jpeg_quality_iframe)
                 self._baseline_bgr = curr.copy()
                 self._baseline_gray_masked = curr_gray_masked
                 self._last_iframe_ts = ts
+                self._last_packet_ts = ts
+                if hwnd is not None and hwnd != 0:
+                    self._last_hwnd = hwnd
                 self.iframe_count += 1
                 return VisionPacket(
                     kind="iframe",
@@ -1447,6 +1499,9 @@ class DeltaVisionEngine:
 
             self._baseline_bgr[y0:y1, x0:x1] = curr[y0:y1, x0:x1]
             self._baseline_gray_masked[y0:y1, x0:x1] = curr_gray_masked[y0:y1, x0:x1]
+            self._last_packet_ts = ts
+            if hwnd is not None and hwnd != 0:
+                self._last_hwnd = hwnd
             self.patch_count += 1
 
             nx0 = int(round((float(x0) * 1000.0) / float(frame_w)))
@@ -1498,6 +1553,7 @@ class AudioOutputPlayer:
         self._stream: Any = None
         self._active = False
         self._pending = bytearray()
+        self._lock = threading.Lock()
 
     def start(self) -> None:
         if sd is None or self._active:
@@ -1519,19 +1575,39 @@ class AudioOutputPlayer:
 
     def _callback(self, outdata: Any, frames: int, _time_info: Any, _status: Any) -> None:
         needed = frames * self.channels * 2  # int16 = 2 bytes
-        while len(self._pending) < needed:
-            try:
-                self._pending.extend(self._buf.get_nowait())
-            except queue.Empty:
-                break
-        if len(self._pending) >= needed:
-            outdata[:] = bytes(self._pending[:needed])
-            del self._pending[:needed]
-        else:
-            avail = len(self._pending)
-            outdata[:avail] = bytes(self._pending)
-            outdata[avail:] = b"\x00" * (needed - avail)
-            self._pending.clear()
+        with self._lock:
+            while len(self._pending) < needed:
+                try:
+                    self._pending.extend(self._buf.get_nowait())
+                except queue.Empty:
+                    break
+            if len(self._pending) >= needed:
+                outdata[:] = bytes(self._pending[:needed])
+                del self._pending[:needed]
+            else:
+                avail = len(self._pending)
+                outdata[:avail] = bytes(self._pending)
+                outdata[avail:] = b"\x00" * (needed - avail)
+                self._pending.clear()
+
+    def has_pending_audio(self) -> bool:
+        if not self._active:
+            return False
+        with self._lock:
+            return (not self._buf.empty()) or (len(self._pending) > 0)
+
+    async def wait_until_drained(
+        self,
+        timeout_s: float = 6.0,
+        stop_event: Optional[asyncio.Event] = None,
+    ) -> None:
+        if not self._active:
+            return
+        deadline = time.monotonic() + max(0.1, float(timeout_s))
+        while time.monotonic() < deadline and self.has_pending_audio():
+            if stop_event is not None and stop_event.is_set():
+                return
+            await asyncio.sleep(0.05)
 
     def write(self, pcm_bytes: bytes) -> None:
         if not self._active or not pcm_bytes:
@@ -1547,7 +1623,8 @@ class AudioOutputPlayer:
             pass
 
     def flush(self) -> None:
-        self._pending.clear()
+        with self._lock:
+            self._pending.clear()
         while True:
             try:
                 self._buf.get_nowait()
@@ -2004,7 +2081,7 @@ class IPCEmitter:
 
     @staticmethod
     def _log_event(event_type: str, msg: dict[str, Any]) -> None:
-        if event_type == "audio_level":
+        if event_type in ("audio_level", "token_usage"):
             return
         compact = {k: v for k, v in msg.items() if k not in ("type", "ts")}
         LOGGER.info("IPC_OUT [%s] %s", event_type, json.dumps(compact, ensure_ascii=False, default=str))
@@ -2169,11 +2246,22 @@ class SmartDiveStreamRunner:
         self._active_viewport_rect: Optional[tuple[int, int, int, int]] = None
         self._rolling_turns: list[str] = []
         self._escalation_queue: "asyncio.Queue[tuple[dict[str, Any], np.ndarray]]" = asyncio.Queue(maxsize=2)
+        self._context_sync_queue: "asyncio.Queue[str]" = asyncio.Queue(maxsize=16)
+        self._tool_rounds: int = 0
+        self._tool_limit_notified: bool = False
+        self._model_speaking: bool = False
+        self._model_idle_event = asyncio.Event()
+        self._model_idle_event.set()
+        self._last_usage_tokens: int = 0
 
         state_dir = Path(str(self.config.get("state_dir") or "state"))
         if not state_dir.is_absolute():
             state_dir = Path(__file__).resolve().parent / state_dir
         self._state_dir = state_dir
+        self._resume_handle_ttl_s: float = max(
+            300.0, float(self.config.get("resume_handle_ttl_seconds", 3000.0))
+        )
+        self._resume_handle_saved_at: float = 0.0
         self._resume_handle: Optional[str] = self._load_resume_handle()
 
         def _emit_from_voice(event_or_type: Any, payload: Optional[dict[str, Any]] = None) -> None:
@@ -2231,6 +2319,7 @@ class SmartDiveStreamRunner:
                 ),
                 emit_event=self._emit_cb,
                 on_escalate=self._on_skill_escalation,
+                on_context_update=self._on_skill_context_update,
                 adb_driver=self.adb_driver,
                 input_backend=str(self.config.get("input_backend") or "windows"),
             )
@@ -2267,6 +2356,48 @@ class SmartDiveStreamRunner:
         if self.skill_manager is not None:
             return self.skill_manager.input_backend
         return str(self.config.get("input_backend") or "windows").strip().lower()
+
+    def _should_suppress_windows_uia(self) -> bool:
+        """True in ADB mode or when cropped to an emulator viewport (prevents desktop UIA leaks)."""
+        return (
+            self._get_input_backend() == "adb"
+            or self._active_viewport_rect is not None
+        )
+
+    def _execute_full_stop(self, reason: str = "stop") -> None:
+        """Unified full stop across spoken stop, typed stop, and IPC stop/Esc."""
+        self.audio_player.flush()
+        self._voice_active = False
+        self._text_session_active = False
+        self._seamless_reconnect = False
+        self._tool_rounds = 0
+        self._tool_limit_notified = False
+        self._drain_queue(self.text_cmd_queue)
+        if self.skill_manager is not None:
+            self.skill_manager.abort_all(reason)
+        if self.wake_gate is not None:
+            self.wake_gate.deactivate(reason=reason)
+        else:
+            self.ipc.emit(
+                "voice_state",
+                state="standby",
+                live=False,
+                reason=reason,
+                assistant_name=self.assistant_name,
+            )
+        self.ipc.emit("pointer_dock", reason=reason)
+        self._request_session_stop()
+
+    def _on_skill_context_update(self, summary_line: str) -> None:
+        """Push mid-session skill/memory/character updates into the live session."""
+        loop = self._loop
+        if loop is None or not loop.is_running():
+            return
+
+        def _enqueue() -> None:
+            put_drop_oldest(self._context_sync_queue, summary_line)
+
+        loop.call_soon_threadsafe(_enqueue)
 
     def _get_active_viewport_tuple(self) -> Optional[tuple[int, int, int, int]]:
         return self._active_viewport_rect
@@ -2358,23 +2489,38 @@ class SmartDiveStreamRunner:
             data = json.loads(p.read_text(encoding="utf-8"))
             if not isinstance(data, dict):
                 return None
-            # Handles expire on server after ~2 hours; ignore stale handles older than 90 min
             saved_at = float(data.get("saved_at", 0.0))
-            if (time.time() - saved_at) > 5400.0:
+            if (time.time() - saved_at) > self._resume_handle_ttl_s:
                 return None
             handle = str(data.get("handle") or "").strip()
+            if handle:
+                self._resume_handle_saved_at = saved_at
             return handle or None
         except Exception:
             return None
 
+    def _get_valid_resume_handle(self) -> Optional[str]:
+        """Re-check in-memory resume handle age before every connect (default 50 min TTL)."""
+        if not self._resume_handle:
+            return None
+        if self._resume_handle_saved_at > 0 and (
+            time.time() - self._resume_handle_saved_at
+        ) > self._resume_handle_ttl_s:
+            self._save_resume_handle(None)
+            return None
+        return self._resume_handle
+
     def _save_resume_handle(self, handle: Optional[str]) -> None:
         self._resume_handle = (handle or "").strip() or None
+        self._resume_handle_saved_at = time.time() if self._resume_handle else 0.0
         p = self._resume_handle_file()
         try:
             p.parent.mkdir(parents=True, exist_ok=True)
             if self._resume_handle:
                 p.write_text(
-                    json.dumps({"handle": self._resume_handle, "saved_at": time.time()}),
+                    json.dumps(
+                        {"handle": self._resume_handle, "saved_at": self._resume_handle_saved_at}
+                    ),
                     encoding="utf-8",
                 )
             elif p.is_file():
@@ -2388,7 +2534,6 @@ class SmartDiveStreamRunner:
             return
         entry = f"{role}: {clean[:180]}"
         if self._rolling_turns and self._rolling_turns[-1].startswith(f"{role}: "):
-            # Merge streaming transcription fragments on the same speaker turn
             prev = self._rolling_turns[-1][len(role) + 2 :]
             if clean not in prev:
                 merged = f"{prev} {clean}".strip()[-240:]
@@ -2413,6 +2558,7 @@ class SmartDiveStreamRunner:
             window_title=title,
             process_name=proc_name,
             rolling_summary=rolling,
+            active_character=self.skill_manager.active_character,
         )
 
     def _on_skill_escalation(self, status: dict[str, Any], frame_bgr: np.ndarray) -> None:
@@ -2627,9 +2773,11 @@ class SmartDiveStreamRunner:
         while not session_stop.is_set() and not self._shutdown_event.is_set():
             diffs = self.uia_worker.drain_diffs()
             snap = self.uia_worker.get_snapshot()
-            # Skip UIA history spam on canvas/game windows (LDPlayer) or during local skill grind
+            # Guard None uia_element_count (prevents TypeError crash when UIA is unavailable)
+            # and suppress desktop UIA in ADB mode, cropped emulator viewports, or active local grind.
             suppress = (
-                snap.uia_element_count < 3
+                self._should_suppress_windows_uia()
+                or (snap.uia_element_count is not None and snap.uia_element_count < 3)
                 or (
                     self.skill_manager is not None
                     and self.skill_manager.should_suppress_live_vision()
@@ -2652,6 +2800,27 @@ class SmartDiveStreamRunner:
             except asyncio.TimeoutError:
                 pass
 
+    async def _context_sync_loop(
+        self, session: Any, session_stop: asyncio.Event
+    ) -> None:
+        """Push mid-session memory/skill/character updates into Gemini Live without interrupting."""
+        while not session_stop.is_set() and not self._shutdown_event.is_set():
+            try:
+                note = await asyncio.wait_for(self._context_sync_queue.get(), timeout=0.4)
+            except asyncio.TimeoutError:
+                continue
+            if not note:
+                continue
+            try:
+                await session.send_client_content(
+                    turns=genai_types.Content(
+                        role="user", parts=[genai_types.Part(text=note)]
+                    ),
+                    turn_complete=False,
+                )
+            except Exception as exc:
+                LOGGER.warning("Failed sending mid-session context sync: %s", exc)
+
     async def _escalation_sender_loop(
         self, session: Any, session_stop: asyncio.Event
     ) -> None:
@@ -2664,6 +2833,12 @@ class SmartDiveStreamRunner:
             except asyncio.TimeoutError:
                 continue
             try:
+                # Wait briefly if assistant is currently mid-sentence so we don't barge in
+                if self._model_speaking:
+                    try:
+                        await asyncio.wait_for(self._model_idle_event.wait(), timeout=3.0)
+                    except asyncio.TimeoutError:
+                        pass
                 # Compact 512px Q55 JPEG for minimal token cost
                 h, w = frame_bgr.shape[:2]
                 if max(w, h) > 512:
@@ -2682,8 +2857,8 @@ class SmartDiveStreamRunner:
                     "Inspect this cropped game screen. If it is a purchase/store prompt or any "
                     "verification/CAPTCHA/anti-bot check, DO NOT click it — alert the user immediately "
                     "so they can handle it manually. If it is a benign game popup (like Daily Bonus/OK), "
-                    "click it once, optionally call `patch_skill` to remember it locally, then call "
-                    "`control_skill(action='resume')`."
+                    "ALWAYS call `patch_skill` BEFORE clicking so the template captures the popup itself, "
+                    "then click it once, then call `control_skill(action='resume')`."
                 )
                 LOGGER.info("SEND_ESCALATION skill=%s kb=%.1f", status.get("skill_id"), len(buf) / 1024.0)
                 await session.send_client_content(
@@ -2713,8 +2888,14 @@ class SmartDiveStreamRunner:
                 continue
             try:
                 self._last_activity_ts = time.monotonic()
+                self._tool_rounds = 0
+                self._tool_limit_notified = False
                 packet = await self._capture_fresh_iframe(reason="text_command")
-                ctx = self.uia_worker.get_context_summary()
+                ctx = (
+                    ""
+                    if self._should_suppress_windows_uia()
+                    else self.uia_worker.get_context_summary()
+                )
                 prompt_text = f"{ctx}\nUser request: {text}" if ctx else text
                 LOGGER.info(
                     "SEND_TEXT_TURN text=%r frame_kb=%.1f ctx_chars=%d",
@@ -2762,10 +2943,16 @@ class SmartDiveStreamRunner:
     async def _receive_loop(
         self, session: Any, session_stop: asyncio.Event
     ) -> None:
-        """Read turns continuously from Gemini Live with session resumption & go_away handling."""
+        """Read turns continuously from Gemini Live with resumption, usage telemetry & non-interrupting follow-ups."""
         pending_tool_followup = False
-        tool_rounds = 0
+        deferred_post_action_text: Optional[str] = None
+        self._tool_rounds = 0
+        self._tool_limit_notified = False
+        self._model_speaking = False
+        self._model_idle_event.set()
         max_tool_rounds = max(8, int(self.config.get("max_tool_rounds", 40)))
+        trigger_tokens = int(self.config.get("compression_trigger_tokens", 24000))
+
         while not session_stop.is_set() and not self._shutdown_event.is_set():
             got_any = False
             should_exit = False
@@ -2797,17 +2984,45 @@ class SmartDiveStreamRunner:
                         should_exit = True
                         break
 
-                # Log token usage when provided so memory pressure is observable
+                # Log token usage at INFO and emit token_usage IPC event for visibility
                 usage = getattr(msg, "usage_metadata", None)
                 if usage is not None:
                     total_tok = getattr(usage, "total_token_count", None)
+                    prompt_tok = getattr(usage, "prompt_token_count", None)
+                    resp_tok = getattr(usage, "response_token_count", None)
+                    cached_tok = getattr(usage, "cached_content_token_count", None)
                     if total_tok is not None:
-                        LOGGER.debug("LIVE_USAGE total_tokens=%s", total_tok)
+                        total_int = int(total_tok)
+                        LOGGER.info(
+                            "LIVE_USAGE total=%d prompt=%s response=%s cached=%s",
+                            total_int,
+                            prompt_tok,
+                            resp_tok,
+                            cached_tok,
+                        )
+                        self.ipc.emit(
+                            "token_usage",
+                            total_tokens=total_int,
+                            prompt_tokens=int(prompt_tok) if prompt_tok is not None else 0,
+                            response_tokens=int(resp_tok) if resp_tok is not None else 0,
+                            cached_tokens=int(cached_tok) if cached_tok is not None else 0,
+                            trigger_tokens=trigger_tokens,
+                        )
+                        # If sliding-window compression dropped tokens, re-push compact pinned refresh
+                        if self._last_usage_tokens >= 18000 and total_int < (self._last_usage_tokens - 4000):
+                            pinned_refresh = self._get_pinned_memory_context()
+                            if pinned_refresh:
+                                put_drop_oldest(
+                                    self._context_sync_queue,
+                                    f"[PINNED REFRESH]\n{pinned_refresh[:900]}",
+                                )
+                        self._last_usage_tokens = total_int
 
                 # Respect server-side tool call cancellations on interruption
                 tool_cancel = getattr(msg, "tool_call_cancellation", None)
                 if tool_cancel is not None:
                     pending_tool_followup = False
+                    deferred_post_action_text = None
                     LOGGER.info("Tool call cancelled by server/interruption.")
 
                 # Tool calls -> delegate to ActionExecutor (non-blocking)
@@ -2821,7 +3036,7 @@ class SmartDiveStreamRunner:
                         n in VISUAL_ACTION_TOOLS for n in called_names
                     )
                     if needs_visual_followup:
-                        tool_rounds += 1
+                        self._tool_rounds += 1
                     try:
                         responses = await self.action_executor.handle_tool_calls(
                             session, tool_call
@@ -2831,12 +3046,44 @@ class SmartDiveStreamRunner:
                         self.ipc.emit("error", source="tool_call", message=str(exc))
                         responses = []
 
-                    # Send ONE settled post-action screenshot only after visual desktop/game actions
-                    # (never after memory/skill/board-text tools or while Tier-1 local grind runs).
+                    # Explicit notice when max_tool_rounds is reached (never silently freeze!)
                     if (
                         responses
                         and needs_visual_followup
-                        and tool_rounds <= max_tool_rounds
+                        and self._tool_rounds > max_tool_rounds
+                        and not self._tool_limit_notified
+                        and not session_stop.is_set()
+                        and not self._shutdown_event.is_set()
+                    ):
+                        self._tool_limit_notified = True
+                        pending_tool_followup = True
+                        LOGGER.warning(
+                            "Reached max_tool_rounds=%d; pausing autonomous loop.",
+                            max_tool_rounds,
+                        )
+                        self.ipc.emit(
+                            "status",
+                            message=f"Paused after {max_tool_rounds} automatic actions — say continue to resume.",
+                        )
+                        limit_prompt = (
+                            f"You reached the safety limit of {max_tool_rounds} automatic actions without user input. "
+                            "Stop calling tools, briefly summarize progress, and ask the user whether to continue."
+                        )
+                        if self._model_speaking:
+                            deferred_post_action_text = limit_prompt
+                        else:
+                            await session.send_client_content(
+                                turns=genai_types.Content(
+                                    role="user",
+                                    parts=[genai_types.Part(text=limit_prompt)],
+                                ),
+                                turn_complete=True,
+                            )
+                    # Send ONE settled post-action screenshot only after visual desktop/game actions
+                    elif (
+                        responses
+                        and needs_visual_followup
+                        and self._tool_rounds <= max_tool_rounds
                         and not session_stop.is_set()
                         and not self._shutdown_event.is_set()
                         and not (
@@ -2846,7 +3093,6 @@ class SmartDiveStreamRunner:
                     ):
                         pending_tool_followup = True
                         try:
-                            # Brief settle wait for visual changes without blocking multi-step flow
                             if "wait" not in called_names and "observe_screen" not in called_names:
                                 await asyncio.to_thread(self._wait_for_visual_settle, 0.9)
                             if not session_stop.is_set() and not self._shutdown_event.is_set():
@@ -2855,7 +3101,7 @@ class SmartDiveStreamRunner:
                                 )
                                 post_ctx = (
                                     ""
-                                    if self._active_viewport_rect is not None
+                                    if self._should_suppress_windows_uia()
                                     else self.uia_worker.get_context_summary()
                                 )
                                 followup = (
@@ -2866,25 +3112,29 @@ class SmartDiveStreamRunner:
                                 if post_ctx:
                                     followup = f"{post_ctx}\n{followup}"
                                 LOGGER.info(
-                                    "SEND_POST_ACTION_TURN round=%d frame_kb=%.1f",
-                                    tool_rounds,
+                                    "SEND_POST_ACTION_TURN round=%d frame_kb=%.1f deferred=%s",
+                                    self._tool_rounds,
                                     len(post_pkt.jpeg_bytes) / 1024.0,
+                                    self._model_speaking,
                                 )
-                                await session.send_client_content(
-                                    turns=genai_types.Content(
-                                        role="user",
-                                        parts=[
-                                            genai_types.Part(
-                                                inline_data=genai_types.Blob(
-                                                    data=post_pkt.jpeg_bytes,
-                                                    mime_type="image/jpeg",
-                                                )
-                                            ),
-                                            genai_types.Part(text=followup),
-                                        ],
-                                    ),
-                                    turn_complete=True,
+                                # Always stream the fresh frame via realtime video (NEVER interrupts speech!)
+                                await session.send_realtime_input(
+                                    video=genai_types.Blob(
+                                        data=post_pkt.jpeg_bytes,
+                                        mime_type="image/jpeg",
+                                    )
                                 )
+                                if self._model_speaking:
+                                    # Defer turn_complete=True until assistant finishes speaking so sentences never chop!
+                                    deferred_post_action_text = followup
+                                else:
+                                    await session.send_client_content(
+                                        turns=genai_types.Content(
+                                            role="user",
+                                            parts=[genai_types.Part(text=followup)],
+                                        ),
+                                        turn_complete=True,
+                                    )
                         except Exception as exc:
                             pending_tool_followup = False
                             LOGGER.warning("Post-action frame follow-up failed: %s", exc)
@@ -2895,7 +3145,11 @@ class SmartDiveStreamRunner:
 
                 if getattr(server_content, "interrupted", False):
                     pending_tool_followup = False
-                    tool_rounds = 0
+                    deferred_post_action_text = None
+                    self._tool_rounds = 0
+                    self._tool_limit_notified = False
+                    self._model_speaking = False
+                    self._model_idle_event.set()
                     self.audio_player.flush()
 
                 # Input transcription (user speech)
@@ -2903,7 +3157,8 @@ class SmartDiveStreamRunner:
                 if in_tr is not None and getattr(in_tr, "text", None):
                     user_text = str(in_tr.text).strip()
                     if user_text:
-                        tool_rounds = 0
+                        self._tool_rounds = 0
+                        self._tool_limit_notified = False
                         self._append_rolling_summary("user", user_text)
                         if self.skill_manager is not None:
                             self.skill_manager.on_user_transcript(user_text)
@@ -2919,13 +3174,7 @@ class SmartDiveStreamRunner:
                             except Exception:
                                 pass
                         if is_stop_phrase(user_text, self.assistant_name):
-                            self.audio_player.flush()
-                            self._text_session_active = False
-                            self._seamless_reconnect = False
-                            if self.skill_manager is not None:
-                                self.skill_manager.abort_all("spoken_stop")
-                            self.ipc.emit("pointer_dock", reason="stop_phrase")
-                            self._request_session_stop()
+                            self._execute_full_stop("spoken_stop")
                             should_exit = True
                             break
 
@@ -2934,6 +3183,8 @@ class SmartDiveStreamRunner:
                 if out_tr is not None and getattr(out_tr, "text", None):
                     model_text = str(out_tr.text).strip()
                     if model_text:
+                        self._model_speaking = True
+                        self._model_idle_event.clear()
                         self._append_rolling_summary("assistant", model_text)
                         self.ipc.emit(
                             "transcript",
@@ -2948,6 +3199,8 @@ class SmartDiveStreamRunner:
                     for part in model_turn.parts:
                         text = getattr(part, "text", None)
                         if text:
+                            self._model_speaking = True
+                            self._model_idle_event.clear()
                             self.ipc.emit(
                                 "transcript",
                                 role="assistant",
@@ -2959,12 +3212,31 @@ class SmartDiveStreamRunner:
                             mime = str(getattr(inline, "mime_type", "") or "").lower()
                             data = getattr(inline, "data", None)
                             if data and mime.startswith("audio/pcm"):
+                                self._model_speaking = True
+                                self._model_idle_event.clear()
                                 self.audio_player.write(bytes(data))
 
-                # In one-shot voice mode, automatically return to zero-cost standby
-                # once the assistant's final turn (after any tool follow-ups) finishes.
-                # In conversation mode, continue looping for the next turn.
+                # On turn_complete: flush any deferred post-action prompt cleanly,
+                # or drain audio before closing in one_shot mode.
                 if getattr(server_content, "turn_complete", False):
+                    self._model_speaking = False
+                    self._model_idle_event.set()
+                    if deferred_post_action_text:
+                        next_prompt = deferred_post_action_text
+                        deferred_post_action_text = None
+                        pending_tool_followup = True
+                        try:
+                            await session.send_client_content(
+                                turns=genai_types.Content(
+                                    role="user",
+                                    parts=[genai_types.Part(text=next_prompt)],
+                                ),
+                                turn_complete=True,
+                            )
+                        except Exception as exc:
+                            pending_tool_followup = False
+                            LOGGER.warning("Deferred post-action turn failed: %s", exc)
+                        continue
                     if pending_tool_followup:
                         pending_tool_followup = False
                         continue
@@ -2973,6 +3245,9 @@ class SmartDiveStreamRunner:
                         and self._get_voice_mode() == "one_shot"
                         and tool_call is None
                     ):
+                        await self.audio_player.wait_until_drained(
+                            timeout_s=6.0, stop_event=session_stop
+                        )
                         self._voice_active = False
                         if self.wake_gate is not None:
                             self.wake_gate.deactivate(reason="one_shot_complete")
@@ -3083,22 +3358,7 @@ class SmartDiveStreamRunner:
             text = str(cmd.get("text") or "").strip()
             if text:
                 if is_stop_phrase(text, self.assistant_name):
-                    self.audio_player.flush()
-                    self._voice_active = False
-                    self._text_session_active = False
-                    self._drain_queue(self.text_cmd_queue)
-                    if self.wake_gate is not None:
-                        self.wake_gate.deactivate(reason="stop_phrase")
-                    else:
-                        self.ipc.emit(
-                            "voice_state",
-                            state="standby",
-                            live=False,
-                            reason="stop_phrase",
-                            assistant_name=self.assistant_name,
-                        )
-                    self.ipc.emit("pointer_dock", reason="stop_phrase")
-                    self._request_session_stop()
+                    self._execute_full_stop("stop_phrase")
                 else:
                     self.ipc.emit("transcript", role="user", text=text, final=True)
                     put_drop_oldest(self.text_cmd_queue, text)
@@ -3106,32 +3366,18 @@ class SmartDiveStreamRunner:
                     self._last_activity_ts = time.monotonic()
                     self._request_session_wake()
         elif action == "stop":
-            self.audio_player.flush()
-            self._voice_active = False
-            self._text_session_active = False
-            self._seamless_reconnect = False
-            self._drain_queue(self.text_cmd_queue)
-            if self.skill_manager is not None:
-                self.skill_manager.abort_all("ipc_stop")
-            if self.wake_gate is not None:
-                self.wake_gate.deactivate(reason="stop")
-            else:
-                self.ipc.emit(
-                    "voice_state",
-                    state="standby",
-                    live=False,
-                    reason="stop",
-                    assistant_name=self.assistant_name,
-                )
-            self.ipc.emit("pointer_dock", reason="stop")
+            self._execute_full_stop("ipc_stop")
             self.ipc.emit(
                 "status", message="Stopped active response, skill runner, and docked pointer"
             )
-            self._request_session_stop()
         elif action in ("stop_skill", "pause_skill", "resume_skill"):
             if self.skill_manager is not None:
                 sub = action.split("_", 1)[0]
-                res = self.skill_manager.control_skill(sub, reason=f"ipc_{action}")
+                res = self.skill_manager.control_skill(
+                    sub,
+                    reason=f"ipc_{action}",
+                    reset_escalations=(action == "resume_skill"),
+                )
                 self.ipc.emit("skill_state", **res)
         elif action == "list_skills":
             if self.skill_manager is not None:
@@ -3273,21 +3519,26 @@ class SmartDiveStreamRunner:
                     continue
 
                 # 2. Lazily initialize Gemini client & LiveConnectConfig ONLY when activated.
+                used_resume_handle: Optional[str] = None
                 try:
                     if self._client is None:
                         self._client = create_genai_client(self.config)
                     pinned_memory = self._get_pinned_memory_context()
+                    used_resume_handle = self._get_valid_resume_handle()
                     live_config = build_live_connect_config(
                         self.config,
                         assistant_name=self.assistant_name,
                         memory_context=pinned_memory,
-                        resume_handle=self._resume_handle,
+                        resume_handle=used_resume_handle,
                     )
                 except Exception as exc:
                     LOGGER.warning("Gemini Live initialization unavailable: %s", exc)
                     if self.ipc_mode:
                         self._text_session_active = False
+                        self._voice_active = False
                         self._drain_queue(self.text_cmd_queue)
+                        if self.wake_gate is not None and self.wake_gate.is_active:
+                            self.wake_gate.deactivate(reason="api_unavailable")
                         self.ipc.emit(
                             "status",
                             message=f"Offline standby (Gemini API unavailable: {exc})",
@@ -3309,10 +3560,12 @@ class SmartDiveStreamRunner:
                     "status", message=f"Connecting to Gemini Live ({model})..."
                 )
                 session_error: Optional[str] = None
+                session_connected = False
                 try:
                     async with self._client.aio.live.connect(
                         model=model, config=live_config
                     ) as session:
+                        session_connected = True
                         self._session = session
                         self.ipc.emit(
                             "status",
@@ -3346,7 +3599,7 @@ class SmartDiveStreamRunner:
                                 )
                                 init_ctx = (
                                     ""
-                                    if self._active_viewport_rect is not None
+                                    if self._should_suppress_windows_uia()
                                     else self.uia_worker.get_context_summary()
                                 )
                                 if init_ctx:
@@ -3375,6 +3628,12 @@ class SmartDiveStreamRunner:
                                     session, self._session_stop_event
                                 ),
                                 name="uia_send",
+                            ),
+                            asyncio.create_task(
+                                self._context_sync_loop(
+                                    session, self._session_stop_event
+                                ),
+                                name="context_sync",
                             ),
                             asyncio.create_task(
                                 self._text_command_sender_loop(
@@ -3447,12 +3706,18 @@ class SmartDiveStreamRunner:
                                     )
                 except Exception as exc:
                     session_error = str(exc)
-                    # Clear expired/rejected resume handle so next retry starts cleanly with pinned memory
-                    if self._resume_handle and "handle" in session_error.lower():
+                    # Unconditionally clear stale resume handle if connect failed before opening
+                    if used_resume_handle and not session_connected:
+                        LOGGER.warning("Clearing stale resume handle after connect error; retrying fresh.")
+                        self._save_resume_handle(None)
+                        self._seamless_reconnect = True
+                    elif self._resume_handle and any(
+                        tok in session_error.lower() for tok in ("handle", "resump", "session not found", "1008")
+                    ):
                         self._save_resume_handle(None)
                     LOGGER.error("Gemini Live session error: %s", exc)
                     self.ipc.emit("error", source="live_session", message=str(exc))
-                    if not self.ipc_mode:
+                    if not self.ipc_mode and not self._seamless_reconnect:
                         return 1
                 finally:
                     self._session = None

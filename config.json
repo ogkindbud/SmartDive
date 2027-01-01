@@ -1,4 +1,5 @@
 {
+  "version": "1.0.1",
   "assistant_name": "SmartDive",
   "model": "gemini-live-1",
   "api_version": "v1beta",
@@ -11,6 +12,8 @@
   "min_diff_ratio": 0.015,
   "canvas_min_diff_ratio": 0.06,
   "canvas_iframe_cooldown_seconds": 6.0,
+  "desktop_frame_cooldown_seconds": 2.0,
+  "window_switch_cooldown_seconds": 2.0,
   "canvas_dhash_threshold": 8,
   "silence_sleep_seconds": 15,
   "uia_poll_interval_ms": 250,
@@ -19,6 +22,7 @@
   "sample_rate": 16000,
   "compression_trigger_tokens": 24000,
   "compression_target_tokens": 12000,
+  "resume_handle_ttl_seconds": 3000,
   "max_tool_rounds": 40,
   "input_backend": "windows",
   "adb_path": "",

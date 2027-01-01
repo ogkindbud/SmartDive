@@ -31,6 +31,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import sys
 import threading
 import time
@@ -43,6 +44,81 @@ LOGGER = logging.getLogger("smartdive.skills")
 
 DEFAULT_CANONICAL_WIDTH = 768
 MAX_MEMORY_BYTES = 4096
+
+# Built-in safety guard keyword blocklists (purchase/billing & human-verification/CAPTCHA)
+BUILTIN_GUARD_KEYWORDS: tuple[tuple[str, str], ...] = (
+    ("com.android.vending", "Google Play Store / Billing overlay detected — human review required"),
+    ("billingactivity", "In-app billing dialog detected — human review required"),
+    ("proxybillingactivity", "In-app billing dialog detected — human review required"),
+    ("iabactivity", "In-app purchase dialog detected — human review required"),
+    ("google play", "Google Play purchase window detected — human review required"),
+    ("confirm purchase", "Purchase confirmation detected — human review required"),
+    ("1-tap buy", "1-tap purchase dialog detected — human review required"),
+    ("checkout", "Checkout screen detected — human review required"),
+    ("recaptcha", "Verification / CAPTCHA challenge detected — please complete manually"),
+    ("hcaptcha", "Verification / CAPTCHA challenge detected — please complete manually"),
+    ("captcha", "Verification / CAPTCHA challenge detected — please complete manually"),
+    ("verify you are human", "Human verification prompt detected — please complete manually"),
+    ("security check", "Security verification prompt detected — please complete manually"),
+)
+
+CYCLE_BOUNDARY_WORDS = re.compile(
+    r"\b(?:rematch|fight|next|again|start|battle|claim|continue|play\s+again|victory|rewards?)\b",
+    re.IGNORECASE,
+)
+LOSS_BOUNDARY_WORDS = re.compile(
+    r"\b(?:defeat|retry|revive|lost|try\s+again|knocked\s+out)\b",
+    re.IGNORECASE,
+)
+
+
+def _tail_lines(text: str, max_chars: int, *, keep_header: bool = False) -> str:
+    """Keep the NEWEST complete lines up to `max_chars` (optionally preserving a Markdown header)."""
+    raw = str(text or "").strip()
+    if not raw or len(raw) <= max_chars:
+        return raw
+    lines = raw.splitlines()
+    header_lines: list[str] = []
+    body_lines = lines
+    if keep_header and lines and lines[0].startswith("#"):
+        header_lines = [lines[0]]
+        if len(lines) > 1 and not lines[1].strip():
+            header_lines.append("")
+            body_lines = lines[2:]
+        else:
+            body_lines = lines[1:]
+    header_txt = ("\n".join(header_lines) + "\n") if header_lines else ""
+    budget = max(64, max_chars - len(header_txt))
+    kept: list[str] = []
+    used = 0
+    for ln in reversed(body_lines):
+        add = len(ln) + (1 if kept else 0)
+        if used + add > budget and kept:
+            break
+        kept.append(ln)
+        used += add
+    kept.reverse()
+    result = (header_txt + "\n".join(kept)).strip()
+    return result[-max_chars:] if len(result) > max_chars else result
+
+
+def _merge_by_id(existing: list[dict[str, Any]], incoming: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Merge lists of rule dicts by `id`, preserving existing order and updating/appending new items."""
+    merged: list[dict[str, Any]] = [dict(item) for item in existing if isinstance(item, dict)]
+    idx_by_id = {
+        str(item.get("id")): i for i, item in enumerate(merged) if item.get("id")
+    }
+    for item in incoming:
+        if not isinstance(item, dict):
+            continue
+        item_id = str(item.get("id") or "")
+        if item_id and item_id in idx_by_id:
+            merged[idx_by_id[item_id]] = {**merged[idx_by_id[item_id]], **item}
+        else:
+            if item_id:
+                idx_by_id[item_id] = len(merged)
+            merged.append(dict(item))
+    return merged
 
 # HSV classification ranges for standard Match-3 gem colors (OpenCV H in [0..179])
 # Tuned for vibrant Match-3 palettes such as WWE Champions (Red, Blue, Green, Yellow, Purple, Black, Loot/Gold)
@@ -641,7 +717,8 @@ class SkillStore:
             if not self.memory_path.is_file():
                 return ""
             try:
-                return self.memory_path.read_text(encoding="utf-8")[:MAX_MEMORY_BYTES]
+                raw = self.memory_path.read_text(encoding="utf-8")
+                return _tail_lines(raw, MAX_MEMORY_BYTES, keep_header=True)
             except OSError:
                 return ""
 
@@ -809,17 +886,313 @@ class SkillStore:
                 matched.append(item)
         return matched
 
+    def characters_dir(self, skill_name: str) -> Path:
+        return self.skill_dir(skill_name) / "characters"
+
+    def character_md_path(self, skill_name: str, character_name: str) -> Path:
+        return self.characters_dir(skill_name) / f"{slugify_skill_name(character_name)}.md"
+
+    def character_index_path(self, skill_name: str) -> Path:
+        return self.characters_dir(skill_name) / "_index.json"
+
+    def runs_log_path(self, skill_name: str) -> Path:
+        return self.skill_dir(skill_name) / "runs.jsonl"
+
+    def append_run_record(self, skill_name: str, record: dict[str, Any]) -> None:
+        with self._lock:
+            p = self.runs_log_path(skill_name)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            with p.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+    def list_characters(self, skill_name: str) -> list[dict[str, Any]]:
+        with self._lock:
+            cdir = self.characters_dir(skill_name)
+            if not cdir.is_dir():
+                return []
+            idx_path = self.character_index_path(skill_name)
+            if idx_path.is_file():
+                try:
+                    data = json.loads(idx_path.read_text(encoding="utf-8"))
+                    if isinstance(data, dict):
+                        return [
+                            {"character_id": slug, **info}
+                            for slug, info in sorted(data.items())
+                            if isinstance(info, dict)
+                        ]
+                except Exception:
+                    pass
+            items: list[dict[str, Any]] = []
+            for md in sorted(cdir.glob("*.md")):
+                prof = self.load_character(skill_name, md.stem)
+                if prof:
+                    st = prof.get("stats") or {}
+                    items.append(
+                        {
+                            "character_id": prof["character_id"],
+                            "name": prof["name"],
+                            "matches_played": int(st.get("matches_played", 0)),
+                            "wins": int(st.get("wins", 0)),
+                            "avg_moves_to_win": st.get("avg_moves_to_win", 0.0),
+                        }
+                    )
+            return items
+
+    def load_character(self, skill_name: str, character_name: str) -> Optional[dict[str, Any]]:
+        slug = slugify_skill_name(character_name)
+        with self._lock:
+            md = self.character_md_path(skill_name, slug)
+            if not md.is_file():
+                return None
+            try:
+                raw = md.read_text(encoding="utf-8")
+                parsed = SkillMarkdownCodec.parse(raw)
+                meta = dict(parsed.get("meta") or {})
+                meta.setdefault("character_id", slug)
+                meta.setdefault("name", str(character_name).strip() or slug)
+                meta.setdefault("skill_id", slugify_skill_name(skill_name))
+                meta.setdefault(
+                    "preferred_colors",
+                    {p["code"]: 1.0 for p in DEFAULT_GEM_COLOR_PROFILES},
+                )
+                meta.setdefault("finisher_order", [])
+                meta.setdefault("locked_order", False)
+                meta.setdefault(
+                    "stats",
+                    {
+                        "sessions": 0,
+                        "matches_played": 0,
+                        "wins": 0,
+                        "losses": 0,
+                        "stalls": 0,
+                        "avg_moves_to_win": 0.0,
+                        "avg_match_sec": 0.0,
+                        "color_effectiveness": {},
+                    },
+                )
+                meta["notes"] = list(parsed.get("notes") or meta.get("notes") or [])
+                meta["path"] = str(md)
+                return meta
+            except Exception as exc:
+                LOGGER.warning("Failed loading character profile %s: %s", md, exc)
+                return None
+
+    def save_character(self, skill_name: str, profile: dict[str, Any]) -> dict[str, Any]:
+        skill_slug = slugify_skill_name(skill_name)
+        char_name = str(profile.get("name") or profile.get("character_id") or "character").strip()
+        char_slug = slugify_skill_name(profile.get("character_id") or char_name)
+        with self._lock:
+            cdir = self.characters_dir(skill_slug)
+            (cdir / "templates").mkdir(parents=True, exist_ok=True)
+
+            now_iso = datetime.now(timezone.utc).isoformat()
+            notes = list(profile.get("notes") or [])
+            meta = {k: v for k, v in profile.items() if k not in ("notes", "path")}
+            meta["schema_version"] = 1
+            meta["character_id"] = char_slug
+            meta["name"] = char_name
+            meta["skill_id"] = skill_slug
+            meta.setdefault("created_at", now_iso)
+            meta["updated_at"] = now_iso
+            meta.setdefault(
+                "preferred_colors",
+                {p["code"]: 1.0 for p in DEFAULT_GEM_COLOR_PROFILES},
+            )
+            meta.setdefault("finisher_order", [])
+            meta.setdefault("locked_order", False)
+            meta.setdefault(
+                "stats",
+                {
+                    "sessions": 0,
+                    "matches_played": 0,
+                    "wins": 0,
+                    "losses": 0,
+                    "stalls": 0,
+                    "avg_moves_to_win": 0.0,
+                    "avg_match_sec": 0.0,
+                    "color_effectiveness": {},
+                },
+            )
+
+            lines = [
+                "---",
+                json.dumps(meta, indent=2, ensure_ascii=False),
+                "---",
+                "",
+                f"# {char_name}",
+                "",
+                "## Learned Notes",
+            ]
+            if notes:
+                for n in notes[-16:]:
+                    s = str(n).strip()
+                    if s:
+                        lines.append(s if s.startswith("-") else f"- {s}")
+            else:
+                lines.append("- (Starter profile — learning move & gem preferences.)")
+            lines.append("")
+
+            md_path = self.character_md_path(skill_slug, char_slug)
+            self._atomic_write_text(md_path, "\n".join(lines))
+
+            # Update compact _index.json
+            idx_path = self.character_index_path(skill_slug)
+            idx_data: dict[str, Any] = {}
+            if idx_path.is_file():
+                try:
+                    loaded_idx = json.loads(idx_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded_idx, dict):
+                        idx_data = loaded_idx
+                except Exception:
+                    pass
+            st = meta.get("stats") or {}
+            played = int(st.get("matches_played", 0))
+            wins = int(st.get("wins", 0))
+            idx_data[char_slug] = {
+                "name": char_name,
+                "matches_played": played,
+                "wins": wins,
+                "win_rate": round(wins / float(played), 3) if played > 0 else 0.0,
+                "avg_moves_to_win": round(float(st.get("avg_moves_to_win", 0.0)), 2),
+                "last_used": now_iso,
+            }
+            self._atomic_write_text(idx_path, json.dumps(idx_data, indent=2, ensure_ascii=False))
+            return {"ok": True, "character_id": char_slug, "name": char_name, "path": str(md_path)}
+
+    def record_character_match_outcome(
+        self,
+        skill_name: str,
+        character_name: str,
+        *,
+        outcome: str,
+        moves: int,
+        duration_s: float,
+        color_swaps: dict[str, int],
+        charge_hits_by_color: dict[str, int],
+        board_delta_by_color: dict[str, list[float]],
+        finisher_deltas: Optional[dict[str, list[float]]] = None,
+    ) -> dict[str, Any]:
+        """Log match telemetry to `runs.jsonl` and adapt character gem weights via bounded EMA."""
+        rec = {
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "character": slugify_skill_name(character_name),
+            "outcome": outcome,
+            "moves": int(moves),
+            "duration_s": round(float(duration_s), 2),
+            "color_swaps": dict(color_swaps),
+            "charge_hits_by_color": dict(charge_hits_by_color),
+            "avg_board_delta_by_color": {
+                k: round(sum(v) / float(len(v)), 3) for k, v in board_delta_by_color.items() if v
+            },
+        }
+        self.append_run_record(skill_name, rec)
+
+        prof = self.load_character(skill_name, character_name) or {
+            "character_id": slugify_skill_name(character_name),
+            "name": character_name,
+            "skill_id": slugify_skill_name(skill_name),
+            "preferred_colors": {p["code"]: 1.0 for p in DEFAULT_GEM_COLOR_PROFILES},
+            "finisher_order": [],
+            "locked_order": False,
+            "stats": {
+                "sessions": 1,
+                "matches_played": 0,
+                "wins": 0,
+                "losses": 0,
+                "stalls": 0,
+                "avg_moves_to_win": 0.0,
+                "avg_match_sec": 0.0,
+                "color_effectiveness": {},
+            },
+            "notes": [],
+        }
+        st = prof["stats"]
+        st["matches_played"] = int(st.get("matches_played", 0)) + 1
+        if outcome == "win":
+            st["wins"] = int(st.get("wins", 0)) + 1
+            prev_m = float(st.get("avg_moves_to_win", 0.0))
+            st["avg_moves_to_win"] = round(
+                float(moves) if prev_m <= 0 else (0.75 * prev_m + 0.25 * float(moves)), 2
+            )
+        elif outcome == "loss":
+            st["losses"] = int(st.get("losses", 0)) + 1
+        else:
+            st["stalls"] = int(st.get("stalls", 0)) + 1
+
+        prev_s = float(st.get("avg_match_sec", 0.0))
+        st["avg_match_sec"] = round(
+            float(duration_s) if prev_s <= 0 else (0.75 * prev_s + 0.25 * float(duration_s)), 2
+        )
+
+        weights = dict(prof.get("preferred_colors") or {})
+        ce = dict(st.get("color_effectiveness") or {})
+        all_deltas = [d for vals in board_delta_by_color.values() for d in vals]
+        mean_delta = (sum(all_deltas) / float(len(all_deltas))) if all_deltas else 0.12
+
+        for code in ("R", "B", "G", "Y", "P", "K", "L"):
+            w = float(weights.get(code, 1.0))
+            swaps = int(color_swaps.get(code, 0))
+            charges = int(charge_hits_by_color.get(code, 0))
+            deltas = board_delta_by_color.get(code) or []
+            avg_d = (sum(deltas) / float(len(deltas))) if deltas else 0.0
+
+            c_stat = dict(ce.get(code) or {"swaps": 0, "charge_hits": 0, "avg_board_delta": 0.0})
+            c_stat["swaps"] = int(c_stat.get("swaps", 0)) + swaps
+            c_stat["charge_hits"] = int(c_stat.get("charge_hits", 0)) + charges
+            if deltas:
+                prev_d = float(c_stat.get("avg_board_delta", 0.0))
+                c_stat["avg_board_delta"] = round(
+                    avg_d if prev_d <= 0 else (0.75 * prev_d + 0.25 * avg_d), 3
+                )
+            ce[code] = c_stat
+
+            # Bounded EMA adaptation [0.75, 1.85]
+            if charges > 0:
+                w += 0.06 * min(3, charges)
+            if outcome == "win" and swaps > 0 and avg_d >= mean_delta:
+                w += 0.03
+            elif swaps > 0 and charges == 0 and outcome in ("loss", "stall"):
+                w -= 0.02
+            elif swaps == 0 and w > 0.92:
+                w -= 0.005
+            weights[code] = round(min(1.85, max(0.75, w)), 3)
+
+        st["color_effectiveness"] = ce
+        prof["preferred_colors"] = weights
+
+        if finisher_deltas and not prof.get("locked_order") and prof.get("finisher_order"):
+            for fin in prof["finisher_order"]:
+                fid = str(fin.get("id") or "")
+                vals = finisher_deltas.get(fid)
+                if vals:
+                    avg_fd = sum(vals) / float(len(vals))
+                    prev_fd = float(fin.get("avg_delta_score", 0.0))
+                    fin["avg_delta_score"] = round(
+                        avg_fd if prev_fd <= 0 else (0.75 * prev_fd + 0.25 * avg_fd), 3
+                    )
+            prof["finisher_order"].sort(
+                key=lambda f: float(f.get("avg_delta_score", f.get("priority", 0.0))),
+                reverse=True,
+            )
+
+        self.save_character(skill_name, prof)
+        return prof
+
     def build_pinned_context(
         self,
         window_title: str = "",
         process_name: str = "",
         rolling_summary: str = "",
+        active_character: Optional[tuple[str, str]] = None,
     ) -> str:
         """Build compact pinned context for Gemini Live `system_instruction` (never evicted)."""
         blocks: list[str] = []
         mem = self.read_memory().strip()
         if mem:
-            blocks.append(f"[PERSISTENT MEMORY (profile={self.profile_hash})]\n{mem[:1800]}")
+            blocks.append(
+                f"[PERSISTENT MEMORY (profile={self.profile_hash})]\n"
+                f"{_tail_lines(mem, 1800, keep_header=True)}"
+            )
 
         all_skills = self.list_skills()
         if all_skills:
@@ -839,8 +1212,29 @@ class SkillStore:
                         + (f"Notes: {notes_tail}" if notes_tail else "")
                     )
 
+        if active_character and len(active_character) == 2:
+            c_skill, c_name = active_character
+            prof = self.load_character(c_skill, c_name)
+            if prof:
+                st = prof.get("stats") or {}
+                top_colors = sorted(
+                    (prof.get("preferred_colors") or {}).items(),
+                    key=lambda kv: float(kv[1]),
+                    reverse=True,
+                )[:4]
+                color_str = ", ".join(f"{k}={v:.2f}" for k, v in top_colors)
+                notes_str = "; ".join((prof.get("notes") or [])[-4:])
+                blocks.append(
+                    f"[ACTIVE CHARACTER: {prof['name']} ({prof['character_id']}) for {c_skill}]\n"
+                    f"Record: {st.get('wins', 0)}W/{st.get('losses', 0)}L/{st.get('stalls', 0)}S "
+                    f"(avg {st.get('avg_moves_to_win', 0)} moves) | Priority colors: {color_str}"
+                    + (f"\nPlaybook: {notes_str[:420]}" if notes_str else "")
+                )
+
         if rolling_summary and rolling_summary.strip():
-            blocks.append(f"[RECENT CONVERSATION SUMMARY]\n{rolling_summary.strip()[:1200]}")
+            blocks.append(
+                f"[RECENT CONVERSATION SUMMARY]\n{_tail_lines(rolling_summary.strip(), 1200)}"
+            )
 
         return "\n\n".join(blocks).strip()
 
@@ -923,8 +1317,85 @@ class Match3BoardAnalyzer:
             return "P"
         return "?"
 
-    def parse_board(self, viewport_bgr: np.ndarray) -> tuple[list[list[str]], float]:
-        """Classify each cell of `board_roi` into a 1-char gem code and return (grid, confidence)."""
+    def verify_board_structure(
+        self,
+        board_bgr: np.ndarray,
+        grid: list[list[str]],
+        known: int,
+    ) -> tuple[bool, dict[str, Any]]:
+        """5-check structural verifier so popups/store modals never pass as a Match-3 gem board."""
+        total = max(1, self.rows * self.cols)
+        known_ratio = float(known) / float(total)
+        counts: dict[str, int] = {}
+        for row in grid:
+            for code in row:
+                if code != "?":
+                    counts[code] = counts.get(code, 0) + 1
+        distinct_colors = len(counts)
+        max_color_share = (max(counts.values()) / float(max(1, known))) if counts else 1.0
+
+        pre_matched, _, _ = self._evaluate_matches(grid)
+        pre_match_ratio = float(pre_matched) / float(total)
+
+        adj_total = 0
+        adj_diff = 0
+        for r in range(self.rows):
+            for c in range(self.cols):
+                if c + 1 < self.cols:
+                    adj_total += 1
+                    if grid[r][c] != grid[r][c + 1]:
+                        adj_diff += 1
+                if r + 1 < self.rows:
+                    adj_total += 1
+                    if grid[r][c] != grid[r + 1][c]:
+                        adj_diff += 1
+        heterogeneity = float(adj_diff) / float(max(1, adj_total))
+
+        # 7x7 grid-line Sobel edge periodicity: boundaries should have stronger gradient than cell cores
+        gray = cv2.cvtColor(board_bgr, cv2.COLOR_BGR2GRAY)
+        gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+        mag = cv2.magnitude(gx, gy)
+        bh, bw = mag.shape[:2]
+        cell_h = float(bh) / float(self.rows)
+        cell_w = float(bw) / float(self.cols)
+
+        border_mask = np.zeros((bh, bw), dtype=bool)
+        for r in range(1, self.rows):
+            y = int(round(r * cell_h))
+            border_mask[max(0, y - 2) : min(bh, y + 3), :] = True
+        for c in range(1, self.cols):
+            x = int(round(c * cell_w))
+            border_mask[:, max(0, x - 2) : min(bw, x + 3)] = True
+
+        interior_mask = ~border_mask
+        border_grad = float(np.mean(mag[border_mask])) if np.any(border_mask) else 0.0
+        interior_grad = float(np.mean(mag[interior_mask])) if np.any(interior_mask) else 0.0
+        edge_ratio = border_grad / (interior_grad + 1e-3)
+
+        ok = (
+            known_ratio >= 0.75
+            and distinct_colors >= 4
+            and max_color_share <= 0.50
+            and pre_match_ratio <= 0.30
+            and heterogeneity >= 0.45
+            and edge_ratio >= 1.25
+        )
+        diag = {
+            "known_ratio": round(known_ratio, 3),
+            "distinct_colors": distinct_colors,
+            "max_color_share": round(max_color_share, 3),
+            "pre_match_ratio": round(pre_match_ratio, 3),
+            "heterogeneity": round(heterogeneity, 3),
+            "edge_ratio": round(edge_ratio, 3),
+            "verified": ok,
+        }
+        return ok, diag
+
+    def parse_board_verified(
+        self, viewport_bgr: np.ndarray
+    ) -> tuple[list[list[str]], float, dict[str, Any]]:
+        """Classify each cell of `board_roi` and structurally verify it is a genuine Match-3 board."""
         vh, vw = viewport_bgr.shape[:2]
         x0, y0, x1, y1 = self.board_roi
         px0 = int(round(min(0.95, max(0.0, float(x0))) * vw))
@@ -933,7 +1404,11 @@ class Match3BoardAnalyzer:
         py1 = int(round(min(1.0, max(y0 + 0.05, float(y1))) * vh))
         board = viewport_bgr[py0:py1, px0:px1]
         if board.size == 0 or board.shape[0] < self.rows * 4 or board.shape[1] < self.cols * 4:
-            return ([["?" for _ in range(self.cols)] for _ in range(self.rows)], 0.0)
+            return (
+                [["?" for _ in range(self.cols)] for _ in range(self.rows)],
+                0.0,
+                {"verified": False, "reason": "board_too_small"},
+            )
 
         hsv = cv2.cvtColor(board, cv2.COLOR_BGR2HSV)
         bh, bw = hsv.shape[:2]
@@ -954,7 +1429,6 @@ class Match3BoardAnalyzer:
                 if core.size == 0:
                     row_codes.append("?")
                     continue
-                # Median HSV is robust to sparkles/specular highlights
                 med = np.median(core.reshape(-1, 3), axis=0)
                 code = self._classify_hsv(float(med[0]), float(med[1]), float(med[2]))
                 if code != "?":
@@ -962,8 +1436,14 @@ class Match3BoardAnalyzer:
                 row_codes.append(code)
             grid.append(row_codes)
 
-        confidence = float(known) / float(max(1, total))
-        return grid, confidence
+        verified, diag = self.verify_board_structure(board, grid, known)
+        confidence = (float(known) / float(max(1, total))) if verified else 0.0
+        return grid, confidence, diag
+
+    def parse_board(self, viewport_bgr: np.ndarray) -> tuple[list[list[str]], float]:
+        """Classify each cell of `board_roi` into a 1-char gem code and return (grid, verified_confidence)."""
+        grid, conf, _ = self.parse_board_verified(viewport_bgr)
+        return grid, conf
 
     @staticmethod
     def format_text_board(grid: list[list[str]]) -> str:
@@ -1149,6 +1629,8 @@ class Win32InputRecorder:
         self._actions: list[RecordedAction] = []
         self._narration: list[tuple[float, str]] = []
         self._started_ts: float = 0.0
+        self._rec_stamp: str = datetime.now(timezone.utc).strftime("%m%d%H%M%S")
+        self._first_drag_frame: Optional[np.ndarray] = None
 
     @property
     def is_recording(self) -> bool:
@@ -1236,9 +1718,11 @@ class Win32InputRecorder:
             if kind == "click":
                 patch = crop_template_patch(frame_down, rx0, ry0, patch_size=64)
                 tpl_hash = format_dhash(compute_dhash(patch))
-                fname = f"step_{step_idx:02d}.png"
+                fname = f"rec_{self._rec_stamp}_step_{step_idx:02d}.png"
                 cv2.imwrite(str(self.templates_dir / fname), patch)
                 tpl_rel = f"templates/{fname}"
+            elif kind == "drag" and self._first_drag_frame is None:
+                self._first_drag_frame = frame_down.copy()
 
         # Brief settle check (~500ms) to detect screen transitions without blocking polling long
         caused_transition = False
@@ -1337,9 +1821,10 @@ class Win32InputRecorder:
                     act.narration = self._attach_narration(act.ts)
             narration_text = " ".join(txt for _, txt in self._narration).strip()
 
-        # Auto-infer Match-3 board ROI if 2+ drags clustered inside a rectangular region
+        # Auto-infer Match-3 board ROI + battle HUD anchor if 2+ drags clustered
         drags = [a for a in actions if a.kind == "drag"]
         inferred_board_roi: Optional[list[float]] = None
+        battle_anchors: list[dict[str, Any]] = []
         if len(drags) >= 2:
             xs = [v for d in drags for v in (d.rel_x, d.rel_x2 or d.rel_x)]
             ys = [v for d in drags for v in (d.rel_y, d.rel_y2 or d.rel_y)]
@@ -1351,6 +1836,17 @@ class Win32InputRecorder:
                 round(min(0.98, max(xs) + pad_x), 3),
                 round(min(0.96, max(ys) + pad_y), 3),
             ]
+            if self._first_drag_frame is not None:
+                hud_patch = crop_template_patch(self._first_drag_frame, 0.50, 0.08, patch_size=64)
+                hud_name = f"rec_{self._rec_stamp}_battle_hud.png"
+                cv2.imwrite(str(self.templates_dir / hud_name), hud_patch)
+                battle_anchors.append(
+                    {
+                        "template": f"templates/{hud_name}",
+                        "roi": [0.25, 0.0, 0.75, 0.22],
+                        "threshold": 0.78,
+                    }
+                )
 
         # Build draft states from recorded clicks so save_skill works even without complex JSON
         draft_states: list[dict[str, Any]] = []
@@ -1364,7 +1860,7 @@ class Win32InputRecorder:
                 ]
                 draft_states.append(
                     {
-                        "id": f"step_{act.step_idx:02d}",
+                        "id": f"rec_{self._rec_stamp}_step_{act.step_idx:02d}",
                         "priority": max(10, 90 - idx * 2),
                         "anchors": [
                             {
@@ -1378,9 +1874,26 @@ class Win32InputRecorder:
                             "fallback_rel": [round(act.rel_x, 4), round(act.rel_y, 4)],
                             "cooldown_ms": 1400,
                         },
+                        "caused_transition": act.caused_transition,
                         "narration": act.narration,
                     }
                 )
+
+        # Auto-assign counts_as_cycle on the loop-boundary state so max_cycles always enforces
+        if draft_states:
+            chosen_idx: Optional[int] = None
+            for i in range(len(draft_states) - 1, -1, -1):
+                if CYCLE_BOUNDARY_WORDS.search(str(draft_states[i].get("narration") or "")):
+                    chosen_idx = i
+                    break
+            if chosen_idx is None:
+                for i in range(len(draft_states) - 1, -1, -1):
+                    if draft_states[i].get("caused_transition"):
+                        chosen_idx = i
+                        break
+            if chosen_idx is None:
+                chosen_idx = len(draft_states) - 1
+            draft_states[chosen_idx]["counts_as_cycle"] = True
 
         self._emit(
             "skill_state",
@@ -1393,12 +1906,15 @@ class Win32InputRecorder:
         return {
             "ok": True,
             "skill_name": self.skill_name,
+            "recorded_at": time.monotonic(),
+            "templates_dir": str(self.templates_dir),
             "goal": self.goal,
             "target_window": self.viewport.to_dict(),
             "step_count": len(actions),
             "steps": [a.to_dict() for a in actions],
             "narration_summary": narration_text[:600],
             "inferred_board_roi": inferred_board_roi,
+            "battle_anchors": battle_anchors,
             "draft_states": draft_states,
         }
 
@@ -1425,6 +1941,8 @@ class SkillRunner:
         adb_driver: Any = None,
         max_cycles: Optional[int] = None,
         max_minutes: Optional[float] = None,
+        store: Optional[SkillStore] = None,
+        character_profile: Optional[dict[str, Any]] = None,
     ) -> None:
         self.spec = skill_spec
         self.skill_dir = Path(skill_dir)
@@ -1435,6 +1953,10 @@ class SkillRunner:
         self.on_escalate = on_escalate
         self.use_adb = bool(use_adb and adb_driver is not None)
         self.adb_driver = adb_driver
+        self.store = store
+        self.character_profile: Optional[dict[str, Any]] = (
+            dict(character_profile) if isinstance(character_profile, dict) else None
+        )
 
         meta = skill_spec.get("meta") or {}
         policy = meta.get("loop_policy") or {}
@@ -1444,6 +1966,7 @@ class SkillRunner:
         self.skill_id = str(meta.get("skill_id") or self.skill_dir.name)
         self.tick_s = max(0.15, float(policy.get("tick_ms", 400)) / 1000.0)
         self.max_cycles = int(max_cycles if max_cycles is not None else policy.get("max_cycles", 50))
+        self.max_actions = max(20, int(policy.get("max_actions", self.max_cycles * 40)))
         self.max_duration_s = float(
             (max_minutes if max_minutes is not None else policy.get("max_duration_min", 120)) * 60.0
         )
@@ -1462,16 +1985,25 @@ class SkillRunner:
 
         m3 = skill_spec.get("match3") or {}
         self.match3_enabled = bool(m3.get("enabled", False))
+        self.match3_battle_anchors: list[dict[str, Any]] = list(m3.get("battle_anchors") or [])
+        self.allow_unanchored_verified_board = bool(m3.get("allow_unanchored_verified_board", False))
         roi_raw = m3.get("board_roi") or [0.04, 0.44, 0.96, 0.89]
         grid_cfg = m3.get("grid") or {}
+        merged_weights = dict(m3.get("color_weights") or {})
+        if self.character_profile and isinstance(self.character_profile.get("preferred_colors"), dict):
+            merged_weights.update(self.character_profile["preferred_colors"])
         self.match3_analyzer = Match3BoardAnalyzer(
             board_roi=(float(roi_raw[0]), float(roi_raw[1]), float(roi_raw[2]), float(roi_raw[3])),
             rows=int(grid_cfg.get("rows", 7)),
             cols=int(grid_cfg.get("cols", 7)),
-            color_weights=m3.get("color_weights"),
+            color_weights=merged_weights,
         )
         self.swipe_duration_ms = int(m3.get("swipe_duration_ms", 200))
-        self.finisher_buttons: list[dict[str, Any]] = list(m3.get("finisher_buttons") or [])
+        self.finisher_buttons: list[dict[str, Any]] = list(
+            (self.character_profile.get("finisher_order") if self.character_profile else None)
+            or m3.get("finisher_buttons")
+            or []
+        )
 
         self._stop_event = threading.Event()
         self._pause_event = threading.Event()
@@ -1480,6 +2012,17 @@ class SkillRunner:
         self._last_cmd_cursor: Optional[tuple[int, int]] = None
         self._cooldown_until: dict[str, float] = {}
         self._prev_gray: Optional[np.ndarray] = None
+        self._last_adb_focus_check_ts: float = 0.0
+        self._verified_board_streak: int = 0
+
+        # Per-match outcome & move-effectiveness accumulator (0 API tokens)
+        self._match_started_ts: float = 0.0
+        self._match_moves: int = 0
+        self._match_color_swaps: dict[str, int] = {}
+        self._match_charge_hits: dict[str, int] = {}
+        self._match_color_deltas: dict[str, list[float]] = {}
+        self._match_finisher_deltas: dict[str, list[float]] = {}
+        self._pending_move_eval: Optional[dict[str, Any]] = None
 
         self.state: str = "idle"
         self.cycles: int = 0
@@ -1514,6 +2057,13 @@ class SkillRunner:
         for f in (self.spec.get("match3") or {}).get("finisher_buttons") or []:
             if f.get("ready_template"):
                 refs.add(str(f["ready_template"]))
+        for a in (self.spec.get("match3") or {}).get("battle_anchors") or []:
+            if a.get("template"):
+                refs.add(str(a["template"]))
+        if self.character_profile:
+            for f in self.character_profile.get("finisher_order") or []:
+                if f.get("ready_template"):
+                    refs.add(str(f["ready_template"]))
 
         for rel in refs:
             full = (self.skill_dir / rel).resolve()
@@ -1526,12 +2076,29 @@ class SkillRunner:
                 if img is not None and img.size > 0:
                     self._templates[rel] = img
 
-    def reload_spec(self, new_spec: dict[str, Any]) -> None:
+    def reload_spec(
+        self,
+        new_spec: dict[str, Any],
+        character_profile: Optional[dict[str, Any]] = None,
+    ) -> None:
         self.spec = new_spec
+        if character_profile is not None:
+            self.character_profile = dict(character_profile)
         self._load_templates()
         m3 = new_spec.get("match3") or {}
         self.match3_enabled = bool(m3.get("enabled", False))
-        self.finisher_buttons = list(m3.get("finisher_buttons") or [])
+        self.match3_battle_anchors = list(m3.get("battle_anchors") or [])
+        self.allow_unanchored_verified_board = bool(m3.get("allow_unanchored_verified_board", False))
+        merged_weights = dict(m3.get("color_weights") or {})
+        if self.character_profile and isinstance(self.character_profile.get("preferred_colors"), dict):
+            merged_weights.update(self.character_profile["preferred_colors"])
+        for k, v in merged_weights.items():
+            self.match3_analyzer.color_weights[str(k).upper()[:1]] = float(v)
+        self.finisher_buttons = list(
+            (self.character_profile.get("finisher_order") if self.character_profile else None)
+            or m3.get("finisher_buttons")
+            or []
+        )
 
     @property
     def is_running(self) -> bool:
@@ -1540,6 +2107,7 @@ class SkillRunner:
     def status_dict(self) -> dict[str, Any]:
         return {
             "skill_id": self.skill_id,
+            "character": (self.character_profile or {}).get("name") or "",
             "state": self.state,
             "backend": "adb" if self.use_adb else "windows",
             "cycles": self.cycles,
@@ -1589,18 +2157,151 @@ class SkillRunner:
         self.pause_reason = reason
         self._emit("skill_state", self.status_dict())
 
-    def resume(self) -> None:
+    def resume(self, *, reset_escalations: bool = False) -> None:
         self._last_cmd_cursor = None
         self._last_progress_ts = time.monotonic()
-        self._consecutive_escalations = 0
+        if reset_escalations:
+            self._consecutive_escalations = 0
         self.pause_reason = ""
         self.state = "running"
         self._pause_event.clear()
         self._emit("skill_state", self.status_dict())
 
+    def _finalize_match_outcome(self, outcome: str) -> None:
+        """Record match telemetry into `runs.jsonl` and update active character weights."""
+        if self._match_moves <= 0:
+            return
+        dur_s = max(0.5, time.monotonic() - self._match_started_ts) if self._match_started_ts else 0.5
+        if self.store is not None:
+            char_name = (
+                (self.character_profile or {}).get("name")
+                or (self.character_profile or {}).get("character_id")
+                or "default"
+            )
+            updated = self.store.record_character_match_outcome(
+                self.skill_id,
+                char_name,
+                outcome=outcome,
+                moves=self._match_moves,
+                duration_s=dur_s,
+                color_swaps=self._match_color_swaps,
+                charge_hits_by_color=self._match_charge_hits,
+                board_delta_by_color=self._match_color_deltas,
+                finisher_deltas=self._match_finisher_deltas,
+            )
+            if self.character_profile is not None:
+                self.character_profile = updated
+                for k, v in (updated.get("preferred_colors") or {}).items():
+                    self.match3_analyzer.color_weights[str(k).upper()[:1]] = float(v)
+        self._match_started_ts = 0.0
+        self._match_moves = 0
+        self._match_color_swaps.clear()
+        self._match_charge_hits.clear()
+        self._match_color_deltas.clear()
+        self._match_finisher_deltas.clear()
+        self._pending_move_eval = None
+
+    def _ready_finisher_ids(self, frame_bgr: np.ndarray) -> set[str]:
+        ready: set[str] = set()
+        for fin in self.finisher_buttons:
+            tpl = str(fin.get("ready_template") or "")
+            if tpl and self._match_template(
+                frame_bgr, tpl, fin.get("roi"), float(fin.get("threshold", 0.80))
+            ) is not None:
+                ready.add(str(fin.get("id") or tpl))
+        return ready
+
+    def _evaluate_pending_move_effect(self, frame_bgr: np.ndarray) -> None:
+        """Measure post-move board delta and newly charged finishers once board settles."""
+        pending = self._pending_move_eval
+        if pending is None:
+            return
+        self._pending_move_eval = None
+        grid_after, conf_after = self.match3_analyzer.parse_board(frame_bgr)
+        prev_grid = pending.get("grid_before")
+        delta = 0.0
+        if conf_after >= 0.75 and isinstance(prev_grid, list) and len(prev_grid) == len(grid_after):
+            total = max(1, len(grid_after) * len(grid_after[0]))
+            changed = sum(
+                1
+                for r in range(len(grid_after))
+                for c in range(len(grid_after[0]))
+                if grid_after[r][c] != prev_grid[r][c]
+            )
+            delta = float(changed) / float(total)
+        ready_after = self._ready_finisher_ids(frame_bgr)
+        ready_before = set(pending.get("ready_before") or ())
+        charged_new = bool(ready_after - ready_before)
+
+        if pending.get("kind") == "swap":
+            color = str(pending.get("color") or "?")
+            if color != "?":
+                self._match_color_deltas.setdefault(color, []).append(delta)
+                if charged_new:
+                    self._match_charge_hits[color] = self._match_charge_hits.get(color, 0) + 1
+        elif pending.get("kind") == "finisher":
+            fid = str(pending.get("id") or "move")
+            self._match_finisher_deltas.setdefault(fid, []).append(delta)
+
+    def _check_builtin_safety_guards(self, frame_bgr: np.ndarray) -> Optional[str]:
+        """Hardcoded safety checks for billing/purchase overlays and verification/CAPTCHA prompts."""
+        # 1. Active Windows title check
+        if not self.use_adb and self._viewport is not None and self._viewport.hwnd:
+            title_l = TargetWindowFinder._get_window_text(self._viewport.hwnd).lower()
+            for kw, reason in BUILTIN_GUARD_KEYWORDS:
+                if kw in title_l:
+                    return reason
+
+        # 2. Periodic ADB focus window check (detects Google Play Billing / WebView CAPTCHA activity)
+        if self.use_adb and self.adb_driver is not None:
+            now = time.monotonic()
+            if (now - self._last_adb_focus_check_ts) >= 2.5:
+                self._last_adb_focus_check_ts = now
+                try:
+                    proc = self.adb_driver._run(
+                        ["shell", "dumpsys", "window", "windows"], timeout_s=2.0
+                    )
+                    focus_text = str(proc.stdout or "").lower()
+                    for kw, reason in BUILTIN_GUARD_KEYWORDS:
+                        if kw in focus_text:
+                            return reason
+                except Exception:
+                    pass
+
+        # 3. Bright-white Google Play Billing bottom-sheet heuristic
+        if frame_bgr is not None and frame_bgr.size > 0:
+            fh, fw = frame_bgr.shape[:2]
+            bottom = frame_bgr[int(fh * 0.65) :, :]
+            if bottom.size > 0:
+                hsv_b = cv2.cvtColor(bottom, cv2.COLOR_BGR2HSV)
+                white_mask = (hsv_b[:, :, 1] < 24) & (hsv_b[:, :, 2] > 232)
+                white_ratio = float(np.count_nonzero(white_mask)) / float(white_mask.size)
+                top = frame_bgr[: int(fh * 0.45), :]
+                top_v = float(np.mean(cv2.cvtColor(top, cv2.COLOR_BGR2HSV)[:, :, 2])) if top.size else 0.0
+                # Bright white modal sheet over dimmed/dark game background
+                if white_ratio >= 0.60 and top_v < 115.0:
+                    return "Possible billing or verification overlay detected — human review required"
+
+        return None
+
+    def _battle_anchors_matched(self, frame_bgr: np.ndarray) -> bool:
+        if not self.match3_battle_anchors:
+            return False
+        for anc in self.match3_battle_anchors:
+            hit = self._match_template(
+                frame_bgr,
+                str(anc.get("template") or ""),
+                anc.get("roi"),
+                float(anc.get("threshold", 0.78)),
+            )
+            if hit is None:
+                return False
+        return True
+
     def stop(self, reason: str = "stopped") -> None:
         self._stop_event.set()
         self._pause_event.clear()
+        self._finalize_match_outcome("stall")
         self.state = "stopped"
         self.pause_reason = reason
         if self._thread is not None and self._thread.is_alive() and threading.current_thread() != self._thread:
@@ -1703,7 +2404,21 @@ class SkillRunner:
         """Evaluate one settled frame. Return True if a local action was executed."""
         now = time.monotonic()
 
-        # 1. Safety guards FIRST (purchase prompts, verification/CAPTCHA screens, etc.)
+        # Evaluate board-delta & charge effectiveness of the previous move now that the screen settled
+        if self._pending_move_eval is not None:
+            self._evaluate_pending_move_effect(frame_bgr)
+
+        # 0. Built-in safety guards FIRST (always active even when spec['guards'] is empty)
+        builtin_reason = self._check_builtin_safety_guards(frame_bgr)
+        if builtin_reason:
+            self.pause(builtin_reason)
+            self._emit(
+                "skill_escalation",
+                {"skill_id": self.skill_id, "kind": "guard", "reason": builtin_reason},
+            )
+            return False
+
+        # 1. Learned template safety guards (purchase prompts, verification/CAPTCHA screens, etc.)
         for guard in self.spec.get("guards") or []:
             hit = self._match_template(
                 frame_bgr,
@@ -1748,6 +2463,8 @@ class SkillRunner:
                 self._cooldown_until[pid] = now + cd
                 self.actions_taken += 1
                 self.last_action_desc = f"popup:{pid}"
+                if LOSS_BOUNDARY_WORDS.search(pid):
+                    self._finalize_match_outcome("loss")
                 return True
 
         # 3. Learned States (Fight, Rematch, In-Battle Match-3)
@@ -1801,46 +2518,82 @@ class SkillRunner:
             self.actions_taken += 1
             if st.get("counts_as_cycle"):
                 self.cycles += 1
+                self._finalize_match_outcome("win")
+            elif LOSS_BOUNDARY_WORDS.search(f"{sid} {st.get('narration', '')}"):
+                self._finalize_match_outcome("loss")
             self.last_action_desc = f"state:{sid}"
             return True
 
-        # 4. Fallback direct Match-3 turn if enabled and board is clearly visible
-        if self.match3_enabled:
-            if now >= self._cooldown_until.get("__match3__", 0.0):
+        # 4. Anchored Match-3 turn (NEVER blindly swipe unverified/unanchored popups!)
+        if self.match3_enabled and now >= self._cooldown_until.get("__match3__", 0.0):
+            anchored = self._battle_anchors_matched(frame_bgr)
+            if anchored:
                 if self._run_match3_turn(frame_bgr):
                     self._cooldown_until["__match3__"] = now + 1.3
                     return True
+            elif self.allow_unanchored_verified_board:
+                _, conf, diag = self.match3_analyzer.parse_board_verified(frame_bgr)
+                if diag.get("verified") and conf >= 0.75:
+                    self._verified_board_streak += 1
+                    if self._verified_board_streak >= 2 and self._run_match3_turn(frame_bgr):
+                        self._cooldown_until["__match3__"] = now + 1.3
+                        return True
+                else:
+                    self._verified_board_streak = 0
 
         return False
 
     def _run_match3_turn(self, frame_bgr: np.ndarray) -> bool:
-        # Check charged finisher/signature buttons first
-        for fin in self.finisher_buttons:
-            tpl = str(fin.get("ready_template") or "")
-            if tpl:
-                hit = self._match_template(
-                    frame_bgr, tpl, fin.get("roi"), float(fin.get("threshold", 0.80))
-                )
-                if hit is not None:
-                    if not self._check_safety_before_action():
-                        return False
-                    self._perform_click(hit[0], hit[1])
-                    self.actions_taken += 1
-                    self.last_action_desc = f"finisher:{fin.get('id', 'move')}"
-                    return True
+        grid, conf, diag = self.match3_analyzer.parse_board_verified(frame_bgr)
+        ready_before = self._ready_finisher_ids(frame_bgr)
 
-        grid, conf = self.match3_analyzer.parse_board(frame_bgr)
-        if conf < 0.65:
+        # Check charged finisher/signature buttons first (only when board is verified)
+        if diag.get("verified") and conf >= 0.75:
+            for fin in self.finisher_buttons:
+                tpl = str(fin.get("ready_template") or "")
+                if tpl:
+                    hit = self._match_template(
+                        frame_bgr, tpl, fin.get("roi"), float(fin.get("threshold", 0.80))
+                    )
+                    if hit is not None:
+                        if not self._check_safety_before_action():
+                            return False
+                        if not self._match_started_ts:
+                            self._match_started_ts = time.monotonic()
+                        self._perform_click(hit[0], hit[1])
+                        self.actions_taken += 1
+                        self._match_moves += 1
+                        fid = str(fin.get("id") or "move")
+                        self._pending_move_eval = {
+                            "kind": "finisher",
+                            "id": fid,
+                            "grid_before": grid,
+                            "ready_before": ready_before,
+                        }
+                        self.last_action_desc = f"finisher:{fid}"
+                        return True
+
+        if not diag.get("verified") or conf < 0.75:
             return False
         move = self.match3_analyzer.find_best_swap(grid)
         if move is None:
             return False
         if not self._check_safety_before_action():
             return False
+        if not self._match_started_ts:
+            self._match_started_ts = time.monotonic()
         self._perform_drag(
             move.rel_x1, move.rel_y1, move.rel_x2, move.rel_y2, self.swipe_duration_ms
         )
         self.actions_taken += 1
+        self._match_moves += 1
+        self._match_color_swaps[move.color] = self._match_color_swaps.get(move.color, 0) + 1
+        self._pending_move_eval = {
+            "kind": "swap",
+            "color": move.color,
+            "grid_before": grid,
+            "ready_before": ready_before,
+        }
         self.last_action_desc = f"match3:{move.color}x{move.match_len} ({move.r1},{move.c1})->({move.r2},{move.c2})"
         return True
 
@@ -1853,6 +2606,9 @@ class SkillRunner:
             now = time.monotonic()
             if self.cycles >= self.max_cycles:
                 self.stop(f"Reached max cycles ({self.max_cycles})")
+                break
+            if self.actions_taken >= self.max_actions:
+                self.stop(f"Reached max actions ({self.max_actions})")
                 break
             if (now - self._started_ts) >= self.max_duration_s:
                 self.stop("Reached max duration")
@@ -1872,7 +2628,6 @@ class SkillRunner:
                 diff_ratio = float(np.count_nonzero(cv2.absdiff(gray, self._prev_gray) > 16)) / float(gray.size)
                 self._prev_gray = gray
                 if diff_ratio > self.anim_diff_thresh:
-                    # Board or screen is mid-animation; wait for it to settle
                     time.sleep(self.tick_s)
                     continue
             else:
@@ -1899,6 +2654,7 @@ class SkillRunner:
                     except Exception as exc:
                         LOGGER.warning("Gemini Coach escalation failed: %s", exc)
                 else:
+                    self._finalize_match_outcome("stall")
                     self.pause("Stalled on unrecognized screen — awaiting user")
                     self._emit(
                         "skill_escalation",
@@ -1918,7 +2674,7 @@ class SkillRunner:
 
 
 class SkillManager:
-    """Coordinates SkillStore, Teach Mode recorder, Local SkillRunner, and optional ADB."""
+    """Coordinates SkillStore, Character profiles, Teach Mode recorder, Local SkillRunner, and ADB."""
 
     def __init__(
         self,
@@ -1930,6 +2686,7 @@ class SkillManager:
         drag_fn: Callable[[float, float, float, float, int], dict[str, Any]],
         emit_event: Optional[Callable[[str, dict[str, Any]], None]] = None,
         on_escalate: Optional[Callable[[dict[str, Any], np.ndarray], None]] = None,
+        on_context_update: Optional[Callable[[str], None]] = None,
         adb_driver: Any = None,
         input_backend: str = "windows",
     ) -> None:
@@ -1939,13 +2696,35 @@ class SkillManager:
         self.drag_fn = drag_fn
         self.emit_event = emit_event
         self.on_escalate = on_escalate
+        self.on_context_update = on_context_update
         self.adb_driver = adb_driver
         self.input_backend = "adb" if str(input_backend).strip().lower() == "adb" else "windows"
 
         self._recorder: Optional[Win32InputRecorder] = None
         self._last_recording: Optional[dict[str, Any]] = None
+        self._last_escalation_frame: Optional[tuple[float, str, np.ndarray]] = None
+        self._active_character: Optional[tuple[str, str]] = None
         self._runner: Optional[SkillRunner] = None
         self._lock = threading.RLock()
+
+    def _notify_context_update(self, summary_line: str) -> None:
+        if callable(self.on_context_update) and summary_line.strip():
+            try:
+                self.on_context_update(summary_line.strip())
+            except Exception:
+                pass
+
+    def _handle_runner_escalation(self, status: dict[str, Any], frame_bgr: np.ndarray) -> None:
+        # Cache pre-click escalation frame so patch_skill crops the actual popup, not what's behind it!
+        sid = slugify_skill_name(str(status.get("skill_id") or ""))
+        with self._lock:
+            self._last_escalation_frame = (time.monotonic(), sid, frame_bgr.copy())
+        if callable(self.on_escalate):
+            self.on_escalate(status, frame_bgr)
+
+    @property
+    def active_character(self) -> Optional[tuple[str, str]]:
+        return self._active_character
 
     def set_api_key(self, api_key: Optional[str]) -> str:
         return self.store.set_api_key(api_key)
@@ -1971,8 +2750,11 @@ class SkillManager:
             if self._runner is not None and self._runner.is_running:
                 self._runner.stop(reason=reason)
             if self._recorder is not None and self._recorder.is_recording:
-                self._recorder.stop()
+                summary = self._recorder.stop()
                 self._recorder = None
+                # Preserve non-empty demo recordings even when user says "Stop"!
+                if summary.get("step_count", 0) > 0:
+                    self._last_recording = summary
 
     def set_input_backend(self, backend: str) -> dict[str, Any]:
         norm = str(backend or "").strip().lower()
@@ -2000,7 +2782,9 @@ class SkillManager:
             if self._runner is not None and self._runner.is_running:
                 self._runner.stop("starting_learning")
             if self._recorder is not None and self._recorder.is_recording:
-                self._recorder.stop()
+                prev_summary = self._recorder.stop()
+                if prev_summary.get("step_count", 0) > 0:
+                    self._last_recording = prev_summary
 
             slug = slugify_skill_name(skill_name)
             t_app = (target_app or "").strip()
@@ -2042,7 +2826,57 @@ class SkillManager:
                 self._last_recording = None
                 return {"ok": True, "discarded": True}
             self._last_recording = summary
-            return summary
+
+            # Return a compact <1.5 KB summary to Gemini while keeping full draft_states cached for save_skill()
+            raw_steps = list(summary.get("steps") or [])
+            click_count = sum(1 for s in raw_steps if s.get("kind") == "click")
+            drag_count = sum(1 for s in raw_steps if s.get("kind") == "drag")
+            preview_lines: list[str] = []
+            for s in raw_steps[:20]:
+                tag = " [transition]" if s.get("caused_transition") else ""
+                narr = f" \"{str(s.get('narration'))[:45]}\"" if s.get("narration") else ""
+                if s.get("kind") == "drag":
+                    preview_lines.append(
+                        f"#{s.get('step_idx')} drag ({s.get('rel_x')},{s.get('rel_y')})->({s.get('rel_x2')},{s.get('rel_y2')}){tag}{narr}"
+                    )
+                else:
+                    preview_lines.append(
+                        f"#{s.get('step_idx')} click ({s.get('rel_x')},{s.get('rel_y')}){tag}{narr}"
+                    )
+            return {
+                "ok": True,
+                "skill_name": summary.get("skill_name"),
+                "goal": summary.get("goal"),
+                "target_window_title": (summary.get("target_window") or {}).get("title", ""),
+                "step_count": len(raw_steps),
+                "click_count": click_count,
+                "drag_count": drag_count,
+                "draft_state_count": len(summary.get("draft_states") or []),
+                "inferred_board_roi": summary.get("inferred_board_roi"),
+                "narration_summary": str(summary.get("narration_summary") or "")[:360],
+                "steps_preview": preview_lines,
+                "omitted_steps": max(0, len(raw_steps) - 20),
+                "note": "Full draft states and 64x64 templates are cached locally; call save_skill to persist.",
+            }
+
+    def _match_last_recording(self, slug: str) -> Optional[dict[str, Any]]:
+        rec = self._last_recording
+        if not rec:
+            return None
+        rec_ts = float(rec.get("recorded_at", 0.0))
+        if rec_ts > 0 and (time.monotonic() - rec_ts) > 900.0:
+            return None
+        rec_slug = slugify_skill_name(str(rec.get("skill_name") or ""))
+        if rec_slug == slug:
+            return rec
+        # Allow close name match (e.g. "wwe-champions" <-> "wwe-champions-grind")
+        if rec_slug.startswith(slug) or slug.startswith(rec_slug):
+            return rec
+        toks_a = set(rec_slug.split("-"))
+        toks_b = set(slug.split("-"))
+        if toks_a and toks_b and (len(toks_a & toks_b) / float(max(len(toks_a), len(toks_b)))) >= 0.5:
+            return rec
+        return None
 
     def save_skill(
         self,
@@ -2057,42 +2891,99 @@ class SkillManager:
     ) -> dict[str, Any]:
         slug = slugify_skill_name(skill_name)
         existing = self.store.load_skill(slug) or {}
-        rec = self._last_recording if (self._last_recording and self._last_recording.get("skill_name") == slug) else None
+        rec = self._match_last_recording(slug)
+        resolved_from_rec: Optional[str] = None
 
-        def _parse_json_list(raw: str, fallback: list[Any]) -> list[Any]:
+        # Copy templates if user saved under a slightly different name than start_learning
+        if rec is not None and rec.get("skill_name") != slug:
+            resolved_from_rec = str(rec.get("skill_name"))
+            src_tdir = Path(str(rec.get("templates_dir") or ""))
+            dst_tdir = self.store.templates_dir(slug)
+            if src_tdir.is_dir() and src_tdir.resolve() != dst_tdir.resolve():
+                dst_tdir.mkdir(parents=True, exist_ok=True)
+                for png in src_tdir.glob("*.png"):
+                    dst_file = dst_tdir / png.name
+                    if not dst_file.exists():
+                        try:
+                            shutil.copy2(png, dst_file)
+                        except OSError:
+                            pass
+
+        def _parse_json_list(raw: str) -> Optional[list[Any]]:
             if not raw or not raw.strip():
-                return fallback
+                return None
             try:
                 val = json.loads(raw)
-                return val if isinstance(val, list) else fallback
+                return val if isinstance(val, list) else None
             except ValueError:
-                return fallback
+                return None
 
-        def _parse_json_dict(raw: str, fallback: dict[str, Any]) -> dict[str, Any]:
+        def _parse_json_dict(raw: str) -> Optional[dict[str, Any]]:
             if not raw or not raw.strip():
-                return fallback
+                return None
             try:
                 val = json.loads(raw)
-                return val if isinstance(val, dict) else fallback
+                return val if isinstance(val, dict) else None
             except ValueError:
-                return fallback
+                return None
 
-        default_states = (rec.get("draft_states") if rec else None) or existing.get("states") or []
-        states = _parse_json_list(states_json, default_states)
-        popups = _parse_json_list(popups_json, existing.get("popups") or [])
+        # Merge rather than overwrite existing states, popups, match3, and notes!
+        existing_states = list(existing.get("states") or [])
+        parsed_states = _parse_json_list(states_json)
+        rec_states = list(rec.get("draft_states") or []) if rec else []
+        incoming_states = parsed_states if parsed_states is not None else rec_states
+        states = _merge_by_id(existing_states, incoming_states)
 
-        default_match3 = dict(existing.get("match3") or {"enabled": False})
-        if rec and rec.get("inferred_board_roi") and not default_match3.get("enabled"):
-            default_match3 = {
-                "enabled": True,
-                "board_roi": rec["inferred_board_roi"],
-                "grid": {"rows": 7, "cols": 7},
-                "swipe_duration_ms": 200,
-                "finisher_buttons": [],
+        existing_popups = list(existing.get("popups") or [])
+        parsed_popups = _parse_json_list(popups_json)
+        popups = _merge_by_id(existing_popups, parsed_popups or [])
+
+        match3 = dict(existing.get("match3") or {"enabled": False})
+        if rec and rec.get("inferred_board_roi"):
+            match3.setdefault("enabled", True)
+            match3["enabled"] = True
+            match3.setdefault("board_roi", rec["inferred_board_roi"])
+            match3.setdefault("grid", {"rows": 7, "cols": 7})
+            match3.setdefault("swipe_duration_ms", 200)
+            match3.setdefault("finisher_buttons", [])
+            if rec.get("battle_anchors"):
+                match3["battle_anchors"] = list(match3.get("battle_anchors") or []) + list(
+                    rec["battle_anchors"]
+                )
+        parsed_m3 = _parse_json_dict(match3_json)
+        if parsed_m3 is not None:
+            # Preserve existing battle_anchors / finisher_buttons / color_weights unless explicitly replaced
+            merged_m3 = {**match3, **parsed_m3}
+            if "color_weights" in match3 and "color_weights" in parsed_m3:
+                merged_m3["color_weights"] = {
+                    **dict(match3["color_weights"]),
+                    **dict(parsed_m3["color_weights"]),
+                }
+            match3 = merged_m3
+
+        # Refuse to silently save an empty skill!
+        if not states and not popups and not match3.get("enabled"):
+            return {
+                "ok": False,
+                "error": (
+                    f"Refusing to save empty skill '{slug}' (0 states, 0 popups, Match-3 disabled). "
+                    "Record a demonstration first or pass states_json / match3_json."
+                ),
+                "last_recording_name": (self._last_recording or {}).get("skill_name"),
+                "available": [s["skill_id"] for s in self.store.list_skills()],
             }
-        match3 = _parse_json_dict(match3_json, default_match3)
 
-        # Infer app_match from recording or argument
+        # Ensure at least one state counts as a cycle so max_cycles always enforces
+        if states and not any(bool(s.get("counts_as_cycle")) for s in states):
+            chosen = len(states) - 1
+            for i in range(len(states) - 1, -1, -1):
+                if CYCLE_BOUNDARY_WORDS.search(
+                    f"{states[i].get('id', '')} {states[i].get('narration', '')}"
+                ):
+                    chosen = i
+                    break
+            states[chosen]["counts_as_cycle"] = True
+
         t_win = (rec.get("target_window") if rec else None) or {}
         proc_names = [t_win["process_name"]] if t_win.get("process_name") else (
             ["dnplayer.exe"] if "ldplayer" in (app_match_title or "").lower() else []
@@ -2108,7 +2999,9 @@ class SkillManager:
 
         note_list = list(existing.get("notes") or [])
         if notes and notes.strip():
-            note_list.append(notes.strip())
+            clean_note = notes.strip()
+            if not any(clean_note.lower() == n.lower() for n in note_list):
+                note_list.append(clean_note)
 
         res = self.store.save_skill(
             slug,
@@ -2122,9 +3015,170 @@ class SkillManager:
                 "notes": note_list,
             },
         )
-        if res.get("ok") and callable(self.emit_event):
-            self.emit_event("skill_saved", res)
+        if resolved_from_rec:
+            res["resolved_from_recording"] = resolved_from_rec
+        if res.get("ok"):
+            if callable(self.emit_event):
+                self.emit_event("skill_saved", res)
+            self._notify_context_update(
+                f"[STATE UPDATE] Saved skill '{slug}' ({res['state_count']} states, {res['popup_count']} popups, match3={res['match3_enabled']})."
+            )
         return res
+
+    def list_characters(self, skill_name: str) -> dict[str, Any]:
+        slug = slugify_skill_name(skill_name)
+        return {
+            "ok": True,
+            "skill_id": slug,
+            "active_character": self._active_character[1] if (self._active_character and self._active_character[0] == slug) else None,
+            "characters": self.store.list_characters(slug),
+        }
+
+    def select_character(self, skill_name: str, character_name: str) -> dict[str, Any]:
+        skill_slug = slugify_skill_name(skill_name)
+        char_clean = str(character_name or "").strip()
+        if not char_clean:
+            return {"ok": False, "error": "character_name is required."}
+        existing = self.store.load_character(skill_slug, char_clean)
+        returning = existing is not None
+        if existing is None:
+            prof: dict[str, Any] = {
+                "character_id": slugify_skill_name(char_clean),
+                "name": char_clean,
+                "skill_id": skill_slug,
+                "preferred_colors": {p["code"]: 1.0 for p in DEFAULT_GEM_COLOR_PROFILES},
+                "finisher_order": [],
+                "locked_order": False,
+                "stats": {
+                    "sessions": 1,
+                    "matches_played": 0,
+                    "wins": 0,
+                    "losses": 0,
+                    "stalls": 0,
+                    "avg_moves_to_win": 0.0,
+                    "avg_match_sec": 0.0,
+                    "color_effectiveness": {},
+                },
+                "notes": [],
+            }
+            self.store.save_character(skill_slug, prof)
+        else:
+            prof = existing
+            st = prof.setdefault("stats", {})
+            st["sessions"] = int(st.get("sessions", 0)) + 1
+            self.store.save_character(skill_slug, prof)
+
+        with self._lock:
+            self._active_character = (skill_slug, prof["character_id"])
+            if self._runner is not None and self._runner.skill_id == skill_slug:
+                self._runner.reload_spec(self._runner.spec, character_profile=prof)
+
+        top_colors = sorted(
+            (prof.get("preferred_colors") or {}).items(),
+            key=lambda kv: float(kv[1]),
+            reverse=True,
+        )[:4]
+        color_summary = ", ".join(f"{k}={v:.2f}" for k, v in top_colors)
+        st = prof.get("stats") or {}
+        self._notify_context_update(
+            f"[ACTIVE CHARACTER] {prof['name']} ({'returning' if returning else 'new'}) for {skill_slug}: "
+            f"{st.get('wins', 0)}W/{st.get('losses', 0)}L, colors {color_summary}."
+        )
+        return {
+            "ok": True,
+            "returning": returning,
+            "skill_id": skill_slug,
+            "character_id": prof["character_id"],
+            "name": prof["name"],
+            "preferred_colors": prof.get("preferred_colors"),
+            "stats": st,
+            "notes": (prof.get("notes") or [])[-6:],
+        }
+
+    def update_character_profile(
+        self,
+        skill_name: str,
+        character_name: str,
+        *,
+        preferred_colors_json: str = "",
+        note: str = "",
+        lock_order: Optional[bool] = None,
+        finisher_id: str = "",
+        finisher_x: Optional[float] = None,
+        finisher_y: Optional[float] = None,
+    ) -> dict[str, Any]:
+        skill_slug = slugify_skill_name(skill_name)
+        prof = self.store.load_character(skill_slug, character_name)
+        if prof is None:
+            self.select_character(skill_slug, character_name)
+            prof = self.store.load_character(skill_slug, character_name) or {}
+
+        if preferred_colors_json and preferred_colors_json.strip():
+            try:
+                parsed = json.loads(preferred_colors_json)
+                if isinstance(parsed, dict):
+                    weights = dict(prof.get("preferred_colors") or {})
+                    for k, v in parsed.items():
+                        weights[str(k).upper()[:1]] = round(min(1.85, max(0.75, float(v))), 3)
+                    prof["preferred_colors"] = weights
+            except (ValueError, TypeError):
+                return {"ok": False, "error": "Invalid preferred_colors_json."}
+
+        if note and note.strip():
+            notes = list(prof.get("notes") or [])
+            if not any(note.strip().lower() == n.lower() for n in notes):
+                notes.append(note.strip())
+            prof["notes"] = notes
+
+        if lock_order is not None:
+            prof["locked_order"] = bool(lock_order)
+
+        if finisher_id and finisher_x is not None and finisher_y is not None:
+            rel_x = min(1.0, max(0.0, float(finisher_x) / 1000.0))
+            rel_y = min(1.0, max(0.0, float(finisher_y) / 1000.0))
+            raw = (
+                self.adb_driver.capture_frame()
+                if (self.input_backend == "adb" and self.adb_driver and self.adb_driver.is_available())
+                else self.capture_fn()
+            )
+            if raw is not None and raw.size > 0:
+                if self.input_backend != "adb":
+                    vp = TargetWindowFinder.find_window(
+                        title_regex="LDPlayer",
+                        process_names=["dnplayer.exe"],
+                        preferred_child_class="RenderWindow",
+                    ) or TargetWindowFinder.get_foreground_viewport()
+                    if vp is not None:
+                        raw = crop_frame_to_viewport(raw, vp)
+                canon = resize_canonical(raw, DEFAULT_CANONICAL_WIDTH)
+                patch = crop_template_patch(canon, rel_x, rel_y, patch_size=64)
+                tdir = self.store.characters_dir(skill_slug) / "templates"
+                tdir.mkdir(parents=True, exist_ok=True)
+                fname = f"{slugify_skill_name(character_name)}_{slugify_skill_name(finisher_id)}.png"
+                cv2.imwrite(str(tdir / fname), patch)
+                rel_tpl = f"characters/templates/{fname}"
+                fin_entry = {
+                    "id": slugify_skill_name(finisher_id),
+                    "ready_template": rel_tpl,
+                    "roi": [
+                        round(max(0.0, rel_x - 0.12), 3),
+                        round(max(0.0, rel_y - 0.12), 3),
+                        round(min(1.0, rel_x + 0.12), 3),
+                        round(min(1.0, rel_y + 0.12), 3),
+                    ],
+                    "threshold": 0.80,
+                }
+                prof["finisher_order"] = _merge_by_id(list(prof.get("finisher_order") or []), [fin_entry])
+
+        saved = self.store.save_character(skill_slug, prof)
+        if saved.get("ok"):
+            with self._lock:
+                if self._runner is not None and self._runner.skill_id == skill_slug:
+                    self._runner.reload_spec(self._runner.spec, character_profile=prof)
+            self._notify_context_update(
+                f"[CHARACTER UPDATED] {prof.get('name', character_name)} profile saved."
+            )
+        return {"ok": bool(saved.get("ok")), "character": prof}
 
     def run_skill(
         self,
@@ -2133,6 +3187,7 @@ class SkillManager:
         max_cycles: int = 50,
         max_minutes: float = 120.0,
         backend: Optional[str] = None,
+        character_name: Optional[str] = None,
     ) -> dict[str, Any]:
         with self._lock:
             spec = self.store.load_skill(skill_name)
@@ -2144,6 +3199,14 @@ class SkillManager:
                 }
             if self._runner is not None and self._runner.is_running:
                 self._runner.stop("starting_new_skill")
+
+            skill_slug = slugify_skill_name(skill_name)
+            char_prof: Optional[dict[str, Any]] = None
+            if character_name and character_name.strip():
+                self.select_character(skill_slug, character_name.strip())
+                char_prof = self.store.load_character(skill_slug, character_name.strip())
+            elif self._active_character and self._active_character[0] == skill_slug:
+                char_prof = self.store.load_character(skill_slug, self._active_character[1])
 
             chosen_backend = (backend or self.input_backend).strip().lower()
             use_adb = chosen_backend == "adb" and self.adb_driver is not None and self.adb_driver.is_available()
@@ -2157,18 +3220,22 @@ class SkillManager:
                 click_fn=self.click_fn,
                 drag_fn=self.drag_fn,
                 emit_event=self.emit_event,
-                on_escalate=self.on_escalate,
+                on_escalate=self._handle_runner_escalation,
                 use_adb=use_adb,
                 adb_driver=self.adb_driver,
                 max_cycles=max_cycles,
                 max_minutes=max_minutes,
+                store=self.store,
+                character_profile=char_prof,
             )
             res = runner.start()
             if res.get("ok"):
                 self._runner = runner
             return res
 
-    def control_skill(self, action: str, reason: str = "") -> dict[str, Any]:
+    def control_skill(
+        self, action: str, reason: str = "", *, reset_escalations: bool = False
+    ) -> dict[str, Any]:
         act = str(action or "").strip().lower()
         with self._lock:
             if self._runner is None:
@@ -2176,7 +3243,7 @@ class SkillManager:
             if act == "pause":
                 self._runner.pause(reason or "Paused by user/assistant")
             elif act == "resume":
-                self._runner.resume()
+                self._runner.resume(reset_escalations=reset_escalations)
             elif act == "stop":
                 self._runner.stop(reason or "Stopped by user/assistant")
             elif act == "status":
@@ -2197,41 +3264,53 @@ class SkillManager:
         reason: str = "",
     ) -> dict[str, Any]:
         """Learn a new popup, state, guard, or note into an existing `skill.md` and hot-reload."""
-        spec = self.store.load_skill(skill_name)
+        slug = slugify_skill_name(skill_name)
+        spec = self.store.load_skill(slug)
         if spec is None:
             return {"ok": False, "error": f"Skill '{skill_name}' not found."}
 
         k = str(kind or "").strip().lower()
         if k == "note":
             if note.strip():
-                spec.setdefault("notes", []).append(note.strip())
+                notes = list(spec.get("notes") or [])
+                if not any(note.strip().lower() == n.lower() for n in notes):
+                    notes.append(note.strip())
+                spec["notes"] = notes
         elif k in ("popup", "state", "guard"):
             if x is None or y is None:
                 return {"ok": False, "error": f"patch_skill({k}) requires x and y coordinates (0..1000)."}
             rel_x = min(1.0, max(0.0, float(x) / 1000.0))
             rel_y = min(1.0, max(0.0, float(y) / 1000.0))
 
-            # Grab fresh viewport frame & crop 64x64 template around (rel_x, rel_y)
-            raw = (
-                self.adb_driver.capture_frame()
-                if (self.input_backend == "adb" and self.adb_driver and self.adb_driver.is_available())
-                else self.capture_fn()
-            )
-            if raw is None or raw.size == 0:
-                return {"ok": False, "error": "Unable to capture screen for template patch."}
-            if self.input_backend != "adb":
-                am = (spec.get("meta") or {}).get("app_match") or {}
-                vp = TargetWindowFinder.find_window(
-                    title_regex=am.get("title_regex"),
-                    process_names=am.get("process_names"),
-                    preferred_child_class=am.get("child_window_class"),
+            # Prefer the cached PRE-CLICK escalation frame (<=120s old) so we crop the actual popup!
+            canon: Optional[np.ndarray] = None
+            with self._lock:
+                esc = self._last_escalation_frame
+                if esc is not None and esc[1] == slug and (time.monotonic() - esc[0]) <= 120.0:
+                    canon = resize_canonical(esc[2], DEFAULT_CANONICAL_WIDTH)
+
+            if canon is None:
+                raw = (
+                    self.adb_driver.capture_frame()
+                    if (self.input_backend == "adb" and self.adb_driver and self.adb_driver.is_available())
+                    else self.capture_fn()
                 )
-                if vp is not None:
-                    raw = crop_frame_to_viewport(raw, vp)
-            canon = resize_canonical(raw, DEFAULT_CANONICAL_WIDTH)
+                if raw is None or raw.size == 0:
+                    return {"ok": False, "error": "Unable to capture screen for template patch."}
+                if self.input_backend != "adb":
+                    am = (spec.get("meta") or {}).get("app_match") or {}
+                    vp = TargetWindowFinder.find_window(
+                        title_regex=am.get("title_regex"),
+                        process_names=am.get("process_names"),
+                        preferred_child_class=am.get("child_window_class"),
+                    )
+                    if vp is not None:
+                        raw = crop_frame_to_viewport(raw, vp)
+                canon = resize_canonical(raw, DEFAULT_CANONICAL_WIDTH)
+
             patch = crop_template_patch(canon, rel_x, rel_y, patch_size=64)
             tpl_name = f"{k}_{slugify_skill_name(entry_id)}.png"
-            tdir = self.store.templates_dir(skill_name)
+            tdir = self.store.templates_dir(slug)
             tdir.mkdir(parents=True, exist_ok=True)
             cv2.imwrite(str(tdir / tpl_name), patch)
             tpl_rel = f"templates/{tpl_name}"
@@ -2242,49 +3321,62 @@ class SkillManager:
                 round(min(1.0, rel_y + 0.14), 3),
             ]
             if k == "popup":
-                spec.setdefault("popups", []).append(
-                    {
-                        "id": entry_id,
-                        "priority": 90,
-                        "template": tpl_rel,
-                        "dhash": format_dhash(compute_dhash(patch)),
-                        "roi": roi,
-                        "threshold": 0.83,
-                        "action": {"type": "click_template_center", "cooldown_ms": 1200},
-                    }
+                spec["popups"] = _merge_by_id(
+                    list(spec.get("popups") or []),
+                    [
+                        {
+                            "id": entry_id,
+                            "priority": 90,
+                            "template": tpl_rel,
+                            "dhash": format_dhash(compute_dhash(patch)),
+                            "roi": roi,
+                            "threshold": 0.83,
+                            "action": {"type": "click_template_center", "cooldown_ms": 1200},
+                        }
+                    ],
                 )
             elif k == "guard":
-                spec.setdefault("guards", []).append(
-                    {
-                        "id": entry_id,
-                        "template": tpl_rel,
-                        "roi": roi,
-                        "threshold": 0.82,
-                        "action": "pause_and_ask_user",
-                        "reason": reason or note or f"Guard '{entry_id}' matched — manual review required.",
-                    }
+                spec["guards"] = _merge_by_id(
+                    list(spec.get("guards") or []),
+                    [
+                        {
+                            "id": entry_id,
+                            "template": tpl_rel,
+                            "roi": roi,
+                            "threshold": 0.82,
+                            "action": "pause_and_ask_user",
+                            "reason": reason or note or f"Guard '{entry_id}' matched — manual review required.",
+                        }
+                    ],
                 )
             else:
-                spec.setdefault("states", []).append(
-                    {
-                        "id": entry_id,
-                        "priority": 75,
-                        "anchors": [{"template": tpl_rel, "roi": roi, "threshold": 0.82}],
-                        "action": {
-                            "type": "click_template_center",
-                            "fallback_rel": [round(rel_x, 4), round(rel_y, 4)],
-                            "cooldown_ms": 1400,
-                        },
-                    }
+                spec["states"] = _merge_by_id(
+                    list(spec.get("states") or []),
+                    [
+                        {
+                            "id": entry_id,
+                            "priority": 75,
+                            "anchors": [{"template": tpl_rel, "roi": roi, "threshold": 0.82}],
+                            "action": {
+                                "type": "click_template_center",
+                                "fallback_rel": [round(rel_x, 4), round(rel_y, 4)],
+                                "cooldown_ms": 1400,
+                            },
+                        }
+                    ],
                 )
         else:
             return {"ok": False, "error": f"Unknown patch kind: {kind}"}
 
-        saved = self.store.save_skill(skill_name, spec)
-        if saved.get("ok") and self._runner is not None and self._runner.skill_id == slugify_skill_name(skill_name):
-            reloaded = self.store.load_skill(skill_name)
-            if reloaded:
-                self._runner.reload_spec(reloaded)
+        saved = self.store.save_skill(slug, spec)
+        if saved.get("ok"):
+            if self._runner is not None and self._runner.skill_id == slug:
+                reloaded = self.store.load_skill(slug)
+                if reloaded:
+                    self._runner.reload_spec(reloaded)
+            self._notify_context_update(
+                f"[SKILL PATCHED] Added {k} '{entry_id}' to '{slug}'."
+            )
         return saved
 
     def inspect_board_text(
@@ -2315,18 +3407,25 @@ class SkillManager:
             if board_roi and len(board_roi) == 4
             else (0.04, 0.44, 0.96, 0.89)
         )
-        analyzer = Match3BoardAnalyzer(board_roi=roi_t, rows=rows, cols=cols)
-        grid, conf = analyzer.parse_board(canon)
-        best = analyzer.find_best_swap(grid)
+        weights = None
+        if self._active_character:
+            prof = self.store.load_character(self._active_character[0], self._active_character[1])
+            if prof:
+                weights = prof.get("preferred_colors")
+        analyzer = Match3BoardAnalyzer(board_roi=roi_t, rows=rows, cols=cols, color_weights=weights)
+        grid, conf, diag = analyzer.parse_board_verified(canon)
+        best = analyzer.find_best_swap(grid) if diag.get("verified") else None
         return {
             "ok": True,
+            "verified": bool(diag.get("verified")),
             "confidence": round(conf, 3),
+            "diagnostics": diag,
             "board": analyzer.format_text_board(grid),
             "best_move": best.to_dict() if best else None,
         }
 
     def handle_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
-        """Unified dispatcher called by `ActionExecutor` for skill & memory tools."""
+        """Unified dispatcher called by `ActionExecutor` for skill, character & memory tools."""
         if name == "start_learning":
             return self.start_learning(
                 skill_name=str(args.get("skill_name") or "custom-skill"),
@@ -2366,6 +3465,7 @@ class SkillManager:
                 max_cycles=int(args.get("max_cycles", 50)),
                 max_minutes=float(args.get("max_minutes", 120.0)),
                 backend=args.get("backend"),
+                character_name=args.get("character_name"),
             )
         if name == "control_skill":
             return self.control_skill(
@@ -2382,11 +3482,32 @@ class SkillManager:
                 note=str(args.get("note") or ""),
                 reason=str(args.get("reason") or ""),
             )
+        if name == "list_characters":
+            return self.list_characters(str(args.get("skill_name") or ""))
+        if name == "select_character":
+            return self.select_character(
+                str(args.get("skill_name") or ""),
+                str(args.get("character_name") or ""),
+            )
+        if name == "update_character_profile":
+            return self.update_character_profile(
+                str(args.get("skill_name") or ""),
+                str(args.get("character_name") or ""),
+                preferred_colors_json=str(args.get("preferred_colors_json") or ""),
+                note=str(args.get("note") or ""),
+                lock_order=args.get("lock_order") if "lock_order" in args else None,
+                finisher_id=str(args.get("finisher_id") or ""),
+                finisher_x=float(args["finisher_x"]) if "finisher_x" in args and args["finisher_x"] is not None else None,
+                finisher_y=float(args["finisher_y"]) if "finisher_y" in args and args["finisher_y"] is not None else None,
+            )
         if name == "save_memory":
-            return self.store.save_memory(
+            res = self.store.save_memory(
                 str(args.get("entry") or ""),
                 replace=bool(args.get("replace", False)),
             )
+            if res.get("ok"):
+                self._notify_context_update(f"[MEMORY SAVED] {str(args.get('entry') or '')[:160]}")
+            return res
         if name == "read_memory":
             return {
                 "ok": True,

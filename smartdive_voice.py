@@ -36,6 +36,7 @@ except Exception:  # pragma: no cover - headless fallback
 
 
 DEFAULT_CONFIG: dict[str, Any] = {
+    "version": "1.0.1",
     "assistant_name": "SmartDive",
     "model": "gemini-live-1",
     "api_version": "v1beta",
@@ -48,6 +49,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "min_diff_ratio": 0.015,
     "canvas_min_diff_ratio": 0.06,
     "canvas_iframe_cooldown_seconds": 6.0,
+    "desktop_frame_cooldown_seconds": 2.0,
+    "window_switch_cooldown_seconds": 2.0,
     "canvas_dhash_threshold": 8,
     "silence_sleep_seconds": 15,
     "uia_poll_interval_ms": 250,
@@ -56,6 +59,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "sample_rate": 16000,
     "compression_trigger_tokens": 24000,
     "compression_target_tokens": 12000,
+    "resume_handle_ttl_seconds": 3000,
     "max_tool_rounds": 40,
     "input_backend": "windows",
     "adb_path": "",
@@ -97,6 +101,9 @@ SKILL_TOOL_NAMES: frozenset[str] = frozenset(
         "run_skill",
         "control_skill",
         "patch_skill",
+        "list_characters",
+        "select_character",
+        "update_character_profile",
         "save_memory",
         "read_memory",
         "set_input_backend",
@@ -104,27 +111,54 @@ SKILL_TOOL_NAMES: frozenset[str] = frozenset(
     }
 )
 
-VISUAL_ACTION_TOOLS: frozenset[str] = frozenset(
+# Tools that move/click the visible pointer and must emit pointer_dock when done
+POINTER_ACTION_TOOLS: frozenset[str] = frozenset(
     {
         "move_mouse",
+        "click",
+        "drag",
+        "click_sequence",
+    }
+)
+
+# Tools that mutate screen state and warrant a single post-action settled screenshot
+# (excludes move_mouse and wait to avoid redundant screenshots; those return WHEN_IDLE)
+VISUAL_ACTION_TOOLS: frozenset[str] = frozenset(
+    {
         "click",
         "drag",
         "click_sequence",
         "scroll",
         "type_text",
         "press_key",
-        "wait",
         "observe_screen",
     }
 )
 
+RISKY_DESKTOP_CONTROL_RE = re.compile(
+    r"\b(?:pay(?:\s+now)?|purchase|buy(?:\s+now)?|checkout|place\s+order|"
+    r"delete|remove\s+all|erase|format|uninstall|send\s+money|transfer|"
+    r"confirm\s+payment|confirm\s+purchase|authorize\s+payment)\b",
+    re.IGNORECASE,
+)
+
 EmitEvent = Callable[[str, dict[str, Any]], None]
 
+_STOP_LEADIN = r"(?:(?:ok(?:ay)?|alright|wait|please)[\s,!.?]+){0,2}"
+_STOP_TARGET = (
+    r"(?:\s+(?:listening|grinding|playing|running|recording|clicking|swiping|"
+    r"now|it|all|everything|the\s+(?:game|grind|skill|bot|loop|macro|script)))?"
+)
 _PURE_STOP_PORTABLE_RE = re.compile(
-    r"^(?:please[\s,!.?]+)?"
-    r"stop(?:\s+listening)?"
-    r"(?:[\s,!.?]+stop(?:\s+listening)?)*"
-    r"(?:[\s,!.?]+please)?$",
+    rf"^(?!don'?t\b|do\s+not\b|never\b){_STOP_LEADIN}"
+    rf"(?:stop{_STOP_TARGET}(?:[\s,!.?]+stop{_STOP_TARGET}){{0,3}}"
+    rf"|emergency\s+stop|abort(?:\s+(?:grind|skill|now))?)"
+    rf"(?:[\s,!.?]+please)?$",
+    re.IGNORECASE,
+)
+
+_NEGATED_STOP_RE = re.compile(
+    r"\b(?:don'?t|do\s+not|never|not)\s+(?:ever\s+)?stop\b",
     re.IGNORECASE,
 )
 
@@ -200,10 +234,14 @@ def build_system_instruction(
         "`click_sequence` to batch multiple taps, and `wait` (with `wait_for_settle=true`) while animations play. "
         "CONTINUOUS TASKS: When the user asks you to play or keep grinding a game, DO NOT stop after one move and say 'your turn' — "
         "keep taking the next step (or start a saved local skill via `run_skill`) until the task finishes or the user says 'Stop'. "
-        "WATCH & LEARN SKILLS: When the user says they will show you repeating moves or teach you a game/workflow, "
+        "WATCH & LEARN SKILLS & CHARACTERS: When the user says they will show you repeating moves or teach you a game/workflow, "
         "call `start_learning(skill_name, goal, target_app)` immediately and stay brief while they demonstrate. "
         "When they finish, call `stop_learning`, summarize what you learned, and call `save_skill` to persist `skill.md` "
-        "(which runs locally at 0 image tokens via `run_skill`). Use `save_memory` whenever the user asks you to remember preferences or rules. "
+        "(which runs locally at 0 image tokens via `run_skill`). "
+        "When the user chooses a character to grind (e.g. a wrestler in WWE Champions), call `select_character(skill_name, character_name)` "
+        "FIRST to check if we have a saved profile from previous sessions, then call `run_skill(skill_name, character_name=...)`. "
+        "Use `update_character_profile` if the user coaches preferred colors or finisher order, and `save_memory` for general rules. "
+        "When patching an unknown benign popup during escalation, ALWAYS call `patch_skill` BEFORE clicking to dismiss it so the template captures the popup itself. "
         "When a game like WWE Champions is running, use `inspect_board` for a lightweight text gem matrix instead of asking for extra screenshots. "
         "SAFETY: Never click real-money purchase/store buttons, and never attempt to solve or bypass CAPTCHA, anti-bot, or human-verification challenges — "
         "always pause (`control_skill(action='pause')` if grinding) and alert the user to handle those manually. "
@@ -245,12 +283,11 @@ def _is_pure_stop(text: str) -> bool:
 
 
 def is_stop_phrase(text: str, assistant_name: Optional[str] = None) -> bool:
-    """Return True if `text` is a spoken stop command.
-
-    Recognizes standalone `"Stop"` (with punctuation or repetition) as well as
-    wake-prefixed stop commands such as `"hey smartdive stop"`.
-    """
+    """Return True if `text` is a spoken/typed stop command (rejecting negations & media phrases)."""
     if not isinstance(text, str) or not text.strip():
+        return False
+
+    if len(text) > 160 or _NEGATED_STOP_RE.search(text):
         return False
 
     if _is_pure_stop(text):
@@ -953,8 +990,65 @@ def get_tool_declarations() -> list[types.Tool]:
                         description='Optional override: "windows" or "adb".',
                         enum=["windows", "adb"],
                     ),
+                    "character_name": types.Schema(
+                        type=types.Type.STRING,
+                        description="Optional character name to load learned gem weights and finisher order.",
+                    ),
                 },
                 required=["skill_name"],
+            ),
+        ),
+        types.FunctionDeclaration(
+            name="list_characters",
+            description="List saved character profiles and past win/move records for a skill.",
+            behavior=types.Behavior.NON_BLOCKING,
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "skill_name": types.Schema(type=types.Type.STRING),
+                },
+                required=["skill_name"],
+            ),
+        ),
+        types.FunctionDeclaration(
+            name="select_character",
+            description=(
+                "Select a character to grind for a skill. Checks if this character was used before; "
+                "loads learned gem priorities, finisher order, and match stats (or creates a starter profile)."
+            ),
+            behavior=types.Behavior.NON_BLOCKING,
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "skill_name": types.Schema(type=types.Type.STRING),
+                    "character_name": types.Schema(type=types.Type.STRING),
+                },
+                required=["skill_name", "character_name"],
+            ),
+        ),
+        types.FunctionDeclaration(
+            name="update_character_profile",
+            description=(
+                "Update a character's preferred gem color weights, coaching notes, finisher order lock, "
+                "or capture a ready-finisher button template at (finisher_x, finisher_y)."
+            ),
+            behavior=types.Behavior.NON_BLOCKING,
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "skill_name": types.Schema(type=types.Type.STRING),
+                    "character_name": types.Schema(type=types.Type.STRING),
+                    "preferred_colors_json": types.Schema(
+                        type=types.Type.STRING,
+                        description='Optional JSON map of gem weights e.g. {"K": 1.6, "P": 1.4}.',
+                    ),
+                    "note": types.Schema(type=types.Type.STRING),
+                    "lock_order": types.Schema(type=types.Type.BOOLEAN),
+                    "finisher_id": types.Schema(type=types.Type.STRING),
+                    "finisher_x": types.Schema(type=types.Type.INTEGER),
+                    "finisher_y": types.Schema(type=types.Type.INTEGER),
+                },
+                required=["skill_name", "character_name"],
             ),
         ),
         types.FunctionDeclaration(
@@ -977,7 +1071,8 @@ def get_tool_declarations() -> list[types.Tool]:
             name="patch_skill",
             description=(
                 "Add a newly seen benign popup, state button, safety guard, or coaching note "
-                "into an existing `skill.md` (captures a 64x64 template around x,y) and hot-reload."
+                "into an existing `skill.md` (crops a 64x64 template around x,y from the pre-click frame) "
+                "and hot-reload. ALWAYS call this BEFORE clicking to dismiss a popup."
             ),
             behavior=types.Behavior.NON_BLOCKING,
             parameters=types.Schema(
@@ -1237,6 +1332,31 @@ class ActionExecutor:
             "duration_ms": int(duration_ms),
         }
 
+    def _check_risky_desktop_control_at(self, px: int, py: int) -> Optional[str]:
+        """Inspect UIA control at (px, py) on normal desktop windows to block risky pay/delete/send clicks."""
+        # Skip inside bound emulator viewports or ADB (governed by game safety guards instead)
+        if self._use_adb():
+            return None
+        if callable(self.viewport_getter):
+            try:
+                if self.viewport_getter() is not None:
+                    return None
+            except Exception:
+                pass
+        try:
+            import uiautomation as auto  # type: ignore
+
+            with auto.UIAutomationInitializerInThread():
+                ctrl = auto.ControlFromPoint(int(px), int(py))
+                if ctrl is None:
+                    return None
+                label = str(getattr(ctrl, "Name", "") or "").strip()
+                if label and RISKY_DESKTOP_CONTROL_RE.search(label):
+                    return label
+        except Exception:
+            pass
+        return None
+
     def _run_click(self, x: float, y: float, button: str = "left") -> dict[str, Any]:
         btn = (button or "left").strip().lower()
         if btn not in {"left", "right", "middle", "double"}:
@@ -1251,6 +1371,12 @@ class ActionExecutor:
         if pyautogui is None:
             raise RuntimeError("pyautogui is not available.")
         cx, cy = self._to_screen_pixels(x, y)
+        risky_label = self._check_risky_desktop_control_at(cx, cy)
+        if risky_label:
+            reason = f"Blocked click on risky desktop control '{risky_label}' — user approval required."
+            self._log(f"SAFETY_BLOCK click: {reason}")
+            self._emit("skill_escalation", {"skill_id": "desktop", "kind": "approval", "reason": reason})
+            return {"ok": False, "blocked": True, "requires_approval": True, "error": reason}
         self._log(
             f"ACTION click({btn}): input=({x}, {y}) -> pixels=({cx}, {cy}) screen={self._get_bounds()}"
         )
@@ -1441,15 +1567,16 @@ class ActionExecutor:
             result = {"ok": False, "error": str(exc)}
             self._log(f"TOOL_ERROR id={call_id} name={name} error={exc}")
         finally:
-            if dock_after and not is_skill_tool:
+            if dock_after and name in POINTER_ACTION_TOOLS:
                 self._emit("pointer_dock", {"reason": dock_reason})
 
         self._log(f"TOOL_RESULT id={call_id} name={name} result={result}")
-        # Skill/memory/board tools return WHEN_IDLE so Gemini can speak the result without a fake user turn.
+        # Return WHEN_IDLE for any tool that does NOT trigger a post-action screenshot
+        # (skill/memory/character tools, move_mouse, wait) so Gemini continues cleanly with 0 image tokens.
         scheduling = (
-            types.FunctionResponseScheduling.WHEN_IDLE
-            if is_skill_tool
-            else types.FunctionResponseScheduling.SILENT
+            types.FunctionResponseScheduling.SILENT
+            if name in VISUAL_ACTION_TOOLS
+            else types.FunctionResponseScheduling.WHEN_IDLE
         )
         return types.FunctionResponse(
             id=call_id,
@@ -1474,7 +1601,7 @@ class ActionExecutor:
         try:
             for call in calls:
                 cname = str(getattr(call, "name", "") or "")
-                if cname in VISUAL_ACTION_TOOLS and cname not in ("wait", "observe_screen"):
+                if cname in POINTER_ACTION_TOOLS:
                     touched_pointer = True
                 resp = await self.execute_tool_call(call, dock_after=False)
                 responses.append(resp)
