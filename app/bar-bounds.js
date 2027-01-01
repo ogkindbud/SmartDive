@@ -1,5 +1,5 @@
-// The bar at rest. It only grows when there is something to show.
-const compact = { width: 240, height: 42 };
+// The SmartDive Universe Dock at rest. It only grows when the drawer, a reply, or Settings opens.
+const compact = { width: 128, height: 76 };
 
 // Keep the bar's top center as its anchor. A panel that grows near a
 // display edge may have to shift, but closing it should undo that shift.
@@ -54,7 +54,7 @@ class BarBounds {
   place(area, current, size = compact) {
     const within = (value, low, high) =>
       Math.min(high, Math.max(low, Math.ceil(value)));
-    const width = within(size.width, 180, Math.min(area.width, 480));
+    const width = within(size.width, 120, Math.min(area.width, 480));
     const height = within(size.height, compact.height, area.height - 24);
     if (!current) {
       this.center = area.x + area.width / 2;

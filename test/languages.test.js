@@ -113,15 +113,16 @@ test("a spoken stop works in every language of the phrasebook, and only alone", 
   }
 });
 
-test("a spoken stop can be polite, addressed to Opensky or said twice", () => {
+test("a spoken stop can be polite, addressed to the assistant or said twice", () => {
   for (const text of [
     // As Whisper writes them.
     "Stop! Please",
     "Stop, please.",
     "Please stop",
     "Please, stop listening.",
-    "Hey open sky, stop",
-    "Hey Opensky. Stop!",
+    "Hey smart dive, stop",
+    "Hey SmartDive. Stop!",
+    "SmartDive, stop",
     "Could you stop listening",
     "Can you please stop?",
     "Stop, stop, stop!",
@@ -133,14 +134,16 @@ test("a spoken stop can be polite, addressed to Opensky or said twice", () => {
     "停止，停止。",
   ])
     assert.equal(spokenStop(text), true, text);
+  assert.equal(spokenStop("Hey Nova, stop!", "Nova"), true);
+  assert.equal(spokenStop("Hey Opensky. Stop!", "Opensky"), true);
   for (const text of [
     "Please stop the video",
     "Could you stop the music?",
     "Don’t stop, please",
-    "Hey Opensky, don't stop",
+    "Hey SmartDive, don't stop",
     "Stop, then stop the video",
     "Stop stopping",
-    "Opensky, please",
+    "SmartDive, please",
     "please",
     "",
     // Never slow, whatever a long recording turns into.
@@ -350,28 +353,29 @@ test("translated READMEs keep installation, provider and support details current
   }
 });
 
-test("Opensky's own settings have a name, and the computer's keep theirs", () => {
+test("the assistant's own settings have a name, and the computer's keep theirs", () => {
   for (const text of [
-    "Opensky settings",
-    "Open Sky settings.",
-    "Open Opensky’s settings",
-    "Hey Opensky, settings",
-    "Show Open Sky Settings!",
-    "Open-Spy settings",
+    "SmartDive settings",
+    "Smart Dive settings.",
+    "Open SmartDive’s settings",
+    "Hey SmartDive, settings",
+    "Show Smart Dive Settings!",
     "Open your settings.",
     "Show me your settings",
-    "오픈스카이 설정 열어 줘",
-    "打开Opensky设置。",
-    "Opensky 設定",
+    "SmartDive 설정 열어 줘",
+    "打开SmartDive设置。",
+    "SmartDive 設定",
   ])
     assert(settingsCommand(text), text);
+  assert(settingsCommand("Nova settings", "Nova"));
+  assert(settingsCommand("Open Sky settings.", "OpenSky"));
   for (const text of [
     "Open settings",
-    "Open the sky settings page in Chrome",
+    "Open the settings page in Chrome",
     "Open your settings in Chrome",
     "Your settings",
-    "Opensky settings are confusing",
-    "What are the Opensky settings?",
+    "SmartDive settings are confusing",
+    "What are the SmartDive settings?",
     "설정 열어 줘",
     "",
   ])

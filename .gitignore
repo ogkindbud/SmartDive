@@ -14,3 +14,10 @@ vendor/
 *.key
 coverage/
 preferences.json
+skills/
+state/
+__pycache__/
+*.pyc
+@AutomationLog.txt
+SWARM_LEDGER.md
+Skill_Creation_Visual_Token_Reduction_Optimization.txt

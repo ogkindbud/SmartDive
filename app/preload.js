@@ -1,7 +1,7 @@
 const { contextBridge, ipcRenderer: ipc } = require("electron");
 contextBridge.exposeInMainWorld("sky", {
   on: (name, fn) => {
-    if (["ui", "mark", "clear"].includes(name))
+    if (["ui", "mark", "clear", "smartdive"].includes(name))
       ipc.on(name, (_, ...args) => fn(...args));
   },
   send: (name, ...args) => {
@@ -17,6 +17,11 @@ contextBridge.exposeInMainWorld("sky", {
         "next",
         "warm",
         "naming",
+        "dockDrag",
+        "smartdiveVoiceToggle",
+        "smartdiveVoicePause",
+        "smartdiveCommand",
+        "smartdiveStop",
       ].includes(name)
     )
       ipc.send(name, ...args);
@@ -36,6 +41,8 @@ contextBridge.exposeInMainWorld("sky", {
         "checkUpdates",
         "openLink",
         "openSetup",
+        "smartdiveState",
+        "smartdiveSaveApiKey",
       ].includes(name)
     )
       return ipc.invoke(name, ...args);

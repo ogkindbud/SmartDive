@@ -200,6 +200,11 @@ const { typeLiterally } = require("./input-method");
 const { idleSince } = require("./idle");
 const { x11Idle } = require("./x11-idle");
 const { language, translate } = require("./i18n");
+const { SmartDiveBridge } = require("./smartdive-bridge");
+const {
+  hasGeminiApiKey,
+  saveEncryptedApiKey,
+} = require("./smartdive-secrets");
 // By default, each address of a server gets a quarter of a second to answer. On
 // a slow or busy line none of them makes it, and every download and request
 // fails, however often someone tries.
@@ -285,6 +290,10 @@ let bar,
   hotkey,
   onDevice,
   live,
+  smartdiveBridge = null,
+  smartdiveDriving = false,
+  smartdiveLive = false,
+  smartdiveVoiceMode = "one_shot",
   voice = false,
   busy = false,
   epoch = 0,
@@ -324,6 +333,37 @@ let config = {},
   startedAtLogin = false;
 let toBar = (...message) => bar.webContents.send(...message);
 const ui = (name, data) => bar && !bar.isDestroyed() && toBar("ui", name, data);
+function sendSmartDive(payload) {
+  if (bar && !bar.isDestroyed()) toBar("smartdive", payload);
+}
+function shouldWatchEscape() {
+  return (
+    busy || voice || Boolean(numbers?.active) || smartdiveLive || smartdiveDriving
+  );
+}
+function syncSmartDiveEscape() {
+  if (shouldWatchEscape()) watchEscape();
+  else if (globalShortcut.isRegistered("Escape"))
+    globalShortcut.unregister("Escape");
+}
+function setPointerDriving(driving, force = false) {
+  const next = Boolean(driving);
+  if (force || smartdiveDriving !== next) {
+    smartdiveDriving = next;
+    sendSmartDive({ type: "pointerState", driving: next });
+  }
+  syncSmartDiveEscape();
+}
+function smartdiveEmergencyStop() {
+  smartdiveLive = false;
+  if (smartdiveBridge) {
+    smartdiveBridge.emergencyStop();
+  } else {
+    sendSmartDive({ type: "voiceState", state: "standby", live: false });
+  }
+  clearOverlay();
+  setPointerDriving(false, true);
+}
 // What the menu says while something happens.
 let doingNow = "";
 const status = (text) => {
@@ -804,7 +844,7 @@ const numbers = new Numbers({
   hide: clearOverlay,
   click: (step) => act([step]),
   expire: () => {
-    if (!busy && !voice) globalShortcut.unregister("Escape");
+    if (!shouldWatchEscape()) globalShortcut.unregister("Escape");
     if (!busy) end("note", tr("Numbers hidden."));
     settle();
   },
@@ -1954,6 +1994,7 @@ function watchEscape() {
   if (!globalShortcut.isRegistered("Escape"))
     globalShortcut.register("Escape", () => {
       const now = Date.now();
+      if (smartdiveLive || smartdiveDriving) smartdiveEmergencyStop();
       if (now - escapeTime < 1000) {
         stop();
         hideBar();
@@ -1962,8 +2003,7 @@ function watchEscape() {
         watchEscape();
         clearTimeout(escapeTimer);
         escapeTimer = setTimeout(() => {
-          if (!busy && !voice && !numbers.active)
-            globalShortcut.unregister("Escape");
+          if (!shouldWatchEscape()) globalShortcut.unregister("Escape");
         }, 1050);
         end("note", tr("Stopped. Press Esc again to hide."));
       }
@@ -1979,6 +2019,7 @@ function clearOverlay() {
     pointing = false;
     overlay.webContents.send("clear");
   }
+  setPointerDriving(false);
 }
 const screenSource = (sources) =>
   workScreen.source(
@@ -2224,7 +2265,8 @@ function stop(message = "", { listen = false } = {}) {
   wake.stop();
   if (!again) called = false;
   presence?.setToolTip(restingTip());
-  globalShortcut.unregister("Escape");
+  setPointerDriving(false);
+  if (!shouldWatchEscape()) globalShortcut.unregister("Escape");
   ui("reset");
   if (blocked) {
     request = null;
@@ -2301,7 +2343,7 @@ function finish(message, kind = "done") {
   ui("busy", false);
   settle();
   if (!voice) {
-    if (!numbers.active) globalShortcut.unregister("Escape");
+    if (!shouldWatchEscape()) globalShortcut.unregister("Escape");
     releaseScreen();
     clearTimeout(idleTimer);
     idleTimer = setTimeout(() => {
@@ -2602,6 +2644,7 @@ async function showPointer({ x, y }, point, bounds) {
   coverScreen();
   if (!pointing && overlay.isVisible()) unseen?.leave();
   pointing = true;
+  setPointerDriving(true);
   overlay.setContentProtection(true);
   unseen?.show();
   overlay.showInactive();
@@ -2619,6 +2662,145 @@ function restPointer() {
   if (!pointing) return;
   clearTimeout(pointerTimer);
   pointerTimer = setTimeout(clearOverlay, 900);
+}
+function coverDisplay(display) {
+  if (!overlay || overlay.isDestroyed() || !display?.bounds) return;
+  const { bounds } = display;
+  const now = overlay.isVisible() && overlay.getBounds?.();
+  if (
+    now &&
+    now.x === bounds.x &&
+    now.y === bounds.y &&
+    now.width === bounds.width &&
+    now.height === bounds.height
+  )
+    return;
+  overlay.setBounds(bounds);
+  if (windows && multiple()) overlay.setBounds(bounds);
+}
+function resolveSmartDivePoint(x, y, normalized) {
+  if (normalized) {
+    return {
+      display: shared(),
+      mark: { x, y, rawPixel: false },
+    };
+  }
+  const raw = { x: Math.round(x), y: Math.round(y) };
+  const dip =
+    typeof screen.screenToDipPoint === "function"
+      ? screen.screenToDipPoint(raw)
+      : { x, y };
+  const display = screen.getDisplayNearestPoint(dip);
+  return {
+    display,
+    mark: {
+      x: dip.x - display.bounds.x,
+      y: dip.y - display.bounds.y,
+      rawPixel: true,
+    },
+  };
+}
+function showSmartDiveOverlay(display) {
+  if (!overlay || overlay.isDestroyed()) return false;
+  redraw?.leave();
+  clearTimeout(pointerTimer);
+  clearTimeout(clearMarks);
+  coverDisplay(display);
+  if (!pointing && overlay.isVisible()) unseen?.leave();
+  pointing = true;
+  overlay.setContentProtection(true);
+  unseen?.show();
+  overlay.showInactive();
+  return true;
+}
+function initSmartDiveBridge() {
+  if (smartdiveBridge) return smartdiveBridge;
+  const bridge = new SmartDiveBridge();
+  smartdiveBridge = bridge;
+
+  bridge.on("pointerMove", ({ x, y, normalized, slow }) => {
+    const resolved = resolveSmartDivePoint(x, y, normalized);
+    if (!showSmartDiveOverlay(resolved.display)) return;
+    overlay.webContents.send("mark", {
+      action: "pointer",
+      x: resolved.mark.x,
+      y: resolved.mark.y,
+      rawPixel: resolved.mark.rawPixel,
+      slow: Boolean(slow),
+    });
+    setPointerDriving(true);
+  });
+
+  bridge.on("pointerClick", ({ x, y, normalized }) => {
+    const hasCoords =
+      x !== undefined &&
+      y !== undefined &&
+      Number.isFinite(Number(x)) &&
+      Number.isFinite(Number(y));
+    if (hasCoords) {
+      const resolved = resolveSmartDivePoint(Number(x), Number(y), normalized);
+      if (!showSmartDiveOverlay(resolved.display)) return;
+      overlay.webContents.send("mark", {
+        action: "tap",
+        x: resolved.mark.x,
+        y: resolved.mark.y,
+        rawPixel: resolved.mark.rawPixel,
+      });
+    } else if (overlay && !overlay.isDestroyed() && pointing) {
+      unseen?.show();
+      overlay.webContents.send("mark", { action: "tap" });
+    }
+    setPointerDriving(true);
+  });
+
+  bridge.on("pointerDock", () => {
+    clearOverlay();
+    setPointerDriving(false);
+  });
+
+  bridge.on("ready", ({ assistantName, message }) => {
+    if (assistantName) {
+      sendSmartDive({ type: "config", assistantName });
+    }
+    if (message) {
+      sendSmartDive({ type: "status", message });
+    }
+  });
+
+  bridge.on("voiceState", ({ state, live: isLive, mode }) => {
+    smartdiveLive = Boolean(isLive);
+    if (mode === "conversation" || mode === "one_shot") {
+      smartdiveVoiceMode = mode;
+    }
+    sendSmartDive({
+      type: "voiceState",
+      state,
+      live: smartdiveLive,
+      mode: smartdiveVoiceMode,
+    });
+    syncSmartDiveEscape();
+  });
+
+  bridge.on("audioLevel", ({ level }) => {
+    sendSmartDive({ type: "audioLevel", level });
+  });
+
+  bridge.on("transcript", ({ text, role }) => {
+    sendSmartDive({ type: "transcript", text, role });
+  });
+
+  bridge.on("status", ({ message }) => {
+    sendSmartDive({ type: "status", message });
+  });
+
+  bridge.on("sidecarError", ({ message }) => {
+    sendSmartDive({ type: "status", message });
+  });
+
+  if (process.env.SMARTDIVE_NO_SIDECAR !== "1") {
+    bridge.start();
+  }
+  return bridge;
 }
 async function openProgram(name) {
   if (folders.includes(name)) {
@@ -3406,7 +3588,7 @@ async function execute(steps, localOnly, resolveStep, checkCapture, progress) {
         // and end this request.
         if (sendEscape) await delay(150);
       } finally {
-        if (sendEscape && token === epoch && (busy || voice)) watchEscape();
+        if (sendEscape && token === epoch && shouldWatchEscape()) watchEscape();
       }
     }
     if (a === "type" && driver.gnome && !(await driver.typable(s.text)))
@@ -3899,6 +4081,103 @@ ipcMain.on("resize", (event, width, height) => {
   )
     return;
   position({ width, height });
+});
+ipcMain.on("dockDrag", (event, dx, dy) => {
+  if (!fromBar(event) || !Number.isFinite(dx) || !Number.isFinite(dy)) return;
+  const b = bar.getBounds();
+  const nextX = Math.round(b.x + dx);
+  const nextY = Math.round(b.y + dy);
+  bar.setPosition(nextX, nextY, false);
+  const updated = { x: nextX, y: nextY, width: b.width, height: b.height };
+  layout.center = updated.x + updated.width / 2;
+  layout.top = updated.y;
+  layout.dragged = true;
+  layout.last = updated;
+});
+ipcMain.on("smartdiveVoiceToggle", (event, desired, mode) => {
+  if (!fromBar(event)) return;
+  const next = typeof desired === "boolean" ? desired : !smartdiveLive;
+  const resolvedMode =
+    typeof mode === "string" && mode.trim().toLowerCase() === "conversation"
+      ? "conversation"
+      : typeof mode === "string" && mode.trim()
+        ? "one_shot"
+        : smartdiveVoiceMode;
+  if (next) smartdiveVoiceMode = resolvedMode;
+  if (smartdiveBridge) {
+    const sent = next
+      ? smartdiveBridge.startVoice(resolvedMode)
+      : smartdiveBridge.stopVoice();
+    if (sent) {
+      smartdiveLive = next;
+      syncSmartDiveEscape();
+    }
+    return;
+  }
+  smartdiveLive = next;
+  sendSmartDive({
+    type: "voiceState",
+    state: next ? "listening" : "standby",
+    live: next,
+    mode: smartdiveVoiceMode,
+  });
+  syncSmartDiveEscape();
+});
+ipcMain.on("smartdiveVoicePause", (event) => {
+  if (!fromBar(event)) return;
+  smartdiveLive = false;
+  smartdiveBridge?.pauseVoice();
+  syncSmartDiveEscape();
+});
+ipcMain.on("smartdiveCommand", (event, text) => {
+  if (!fromBar(event) || typeof text !== "string") return;
+  const trimmed = text.trim();
+  if (!trimmed) return;
+  if (smartdiveBridge?.running && smartdiveBridge.sendCommand(trimmed)) return;
+  if (!waylandOnly && configured()) {
+    rememberRequest(trimmed);
+    run(trimmed, request.number);
+    return;
+  }
+  sendSmartDive({
+    type: "status",
+    message: "SmartDive voice sidecar is offline.",
+  });
+});
+ipcMain.on("smartdiveStop", (event) => {
+  if (!fromBar(event)) return;
+  smartdiveEmergencyStop();
+  if (busy || voice || working || numbers.active || reviewing()) stop();
+});
+ipcMain.handle("smartdiveState", (event) => {
+  if (!fromBar(event)) return null;
+  const base = smartdiveBridge?.getState() || {
+    running: false,
+    connected: false,
+    assistantName: "SmartDive",
+    voiceState: "offline",
+    live: false,
+    driving: false,
+    audioLevel: 0,
+    status: "",
+  };
+  return {
+    ...base,
+    driving: smartdiveDriving,
+    voiceMode: base.voiceMode || smartdiveVoiceMode,
+    hasApiKey: hasGeminiApiKey(),
+  };
+});
+ipcMain.handle("smartdiveSaveApiKey", (event, rawKey) => {
+  if (!fromBar(event)) return null;
+  const saved = saveEncryptedApiKey(rawKey);
+  smartdiveBridge?.reloadKey();
+  sendSmartDive({ type: "apiKeyRequired", required: false });
+  sendSmartDive({
+    type: "status",
+    message: "Gemini API key encrypted & saved",
+  });
+  return { ok: true, format: saved.format };
 });
 ipcMain.on("stop", (event, reason) => {
   if (setup?.trial)
@@ -4651,6 +4930,10 @@ function cleanup() {
   whisper?.close();
   onDevice?.close();
   setup?.close();
+  smartdiveLive = false;
+  smartdiveDriving = false;
+  smartdiveBridge?.dispose();
+  smartdiveBridge = null;
 }
 if (
   !app.requestSingleInstanceLock({ waylandOnly }) ||
@@ -4713,9 +4996,14 @@ else
         showing: () => pointing,
       });
     if (mac) redraw = new Redraw(overlay, coverScreen);
-    bar = windowFor("bar", compact);
+    bar = windowFor("bar", {
+      minWidth: Math.min(120, compact.width),
+      minHeight: Math.min(72, compact.height),
+      ...compact,
+    });
     if (windows) trueFocus(bar, () => driver.active());
     toBar = mail(bar.webContents);
+    initSmartDiveBridge();
     visibility = new Visibility(bar, driver, driver.leaving && barLeaves);
     if (waylandOnly)
       bar.on("blur", () => {
@@ -4864,15 +5152,29 @@ else
       displayChanged(event, display);
     });
     if (manyScreens || waylandOnly) screen.on("display-added", displayChanged);
+    bar.webContents.on("did-finish-load", () => {
+      sendSmartDive({
+        type: "config",
+        assistantName: smartdiveBridge?.assistantName || "SmartDive",
+      });
+      sendSmartDive({ type: "pointerState", driving: smartdiveDriving });
+      sendSmartDive({
+        type: "voiceState",
+        state: smartdiveBridge?.voiceState || (smartdiveLive ? "live" : "standby"),
+        live: smartdiveLive,
+        mode: smartdiveBridge?.voiceMode || smartdiveVoiceMode,
+      });
+      if (!hasGeminiApiKey()) {
+        sendSmartDive({ type: "apiKeyRequired", required: true });
+      }
+    });
     // A login launch waits in the tray; the shortcut and tray menu still work.
     bar.once("ready-to-show", () => {
       barReady = true;
       if (startedAtLogin) return;
-      if (!waylandOnly && !config.onboarded)
-        return setup.open(config.setupStep || "welcome");
       if (process.argv.includes("--settings") && !waylandOnly)
         return choose("settings");
-      visibility.showOnReady(show, voice);
+      visibility.showOnReady(() => show({ listen: Boolean(config.onboarded) }), voice);
     });
     bar.on("closed", () => {
       cleanup();

@@ -1,4 +1,71 @@
+const { readFileSync } = require("node:fs");
+const { join } = require("node:path");
 const phrases = require("./phrases.json");
+
+const DEFAULT_ASSISTANT_NAME = "SmartDive";
+const CONFIG_PATH = join(__dirname, "..", "config.json");
+
+function defaultAssistantName() {
+  try {
+    const raw = JSON.parse(readFileSync(CONFIG_PATH, "utf8"));
+    if (
+      raw &&
+      typeof raw.assistant_name === "string" &&
+      raw.assistant_name.trim()
+    )
+      return raw.assistant_name.trim();
+  } catch {
+    // Fall back to default when config.json is absent or unreadable.
+  }
+  return DEFAULT_ASSISTANT_NAME;
+}
+
+function resolveAssistantName(assistantName) {
+  if (typeof assistantName === "string" && assistantName.trim())
+    return assistantName.trim();
+  if (assistantName && typeof assistantName === "object") {
+    const fromOption =
+      assistantName.assistantName ?? assistantName.assistant_name;
+    if (typeof fromOption === "string" && fromOption.trim())
+      return fromOption.trim();
+  }
+  return defaultAssistantName();
+}
+
+function assistantNameTokens(assistantName) {
+  const name = resolveAssistantName(assistantName);
+  const spaced = name
+    .replace(/[-_\s]+/g, " ")
+    .replace(/([\p{Ll}\p{N}])(\p{Lu})/gu, "$1 $2")
+    .replace(/(\p{Lu}+)(\p{Lu}\p{Ll})/gu, "$1 $2");
+  const tokens = spaced.split(/\s+/).filter(Boolean);
+  return tokens.length ? tokens : [DEFAULT_ASSISTANT_NAME];
+}
+
+function escapeRegex(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function assistantNamePattern(assistantName) {
+  return assistantNameTokens(assistantName).map(escapeRegex).join("[\\s\\-_]*");
+}
+
+function editDistance(a, b) {
+  const m = a.length;
+  const n = b.length;
+  const row = Array.from({ length: n + 1 }, (_, j) => j);
+  for (let i = 1; i <= m; i++) {
+    let prev = i - 1;
+    row[0] = i;
+    for (let j = 1; j <= n; j++) {
+      const temp = row[j];
+      row[j] =
+        a[i - 1] === b[j - 1] ? prev : 1 + Math.min(prev, row[j], row[j - 1]);
+      prev = temp;
+    }
+  }
+  return row[n];
+}
 
 // The picker and the prompt use the same closed list. Never interpolate a raw
 // setting as an instruction, or send an arbitrary locale to whisper-server.
@@ -74,37 +141,72 @@ function withoutTrailingPunctuation(text) {
   return text.replace(/[。.!！?？؟۔।።]+$/u, "");
 }
 // Workflows also accept these prefixes but their values are case-sensitive.
-// Whisper can write the greeting as a sentence, such as “Hey Opensky. Scroll down.”
-function withoutCommandPrefix(input) {
+// Whisper can write the greeting as a sentence, such as “Hey SmartDive. Scroll down.”
+function withoutCommandPrefix(input, assistantName) {
+  const pattern = assistantNamePattern(assistantName);
+  const wakePrefix = new RegExp(
+    `^(?:hey,?\\s+)?(?:${pattern})[,.:;!?]?\\s+`,
+    "iu",
+  );
   return input
-    .replace(/^(?:hey,?\s+)?open\s*sky[,.!]?\s+/i, "")
+    .replace(wakePrefix, "")
     .replace(/^(?:please,?\s+)?(?:can|could)\s+you\s+/i, "")
     .replace(/^please,?\s+/i, "");
 }
-// What followed “Hey Opensky”, or undefined if it didn't start with that. In a
-// noisy room, or with an accent, it reads as “They open sky” or “He opens sky”.
-const nameHeard =
-  /^\W*(?:t?hey|hay|hi|he|here|k|key|ok(?:ay)?|pay|say|stay|take)\W+open(?:s|ed)?[ -]?sk(?:y|ies)(?![\p{L}\p{N}])/iu;
-function afterName(text) {
+// What followed “Hey <assistant_name>” or “<assistant_name>”, or undefined if
+// it didn't start with that. Case-insensitive, punctuation-tolerant, and
+// CamelCase-aware (e.g. SmartDive matches both SmartDive and Smart Dive).
+function afterName(text, assistantName) {
+  if (typeof text !== "string" || !text.trim()) return undefined;
+  const pattern = assistantNamePattern(assistantName);
+  const nameHeard = new RegExp(
+    `^[^\\p{L}\\p{N}]*(?:(?:t?hey|hay|hi|he|here|k|key|ok(?:ay)?|pay|say|stay|take)[^\\p{L}\\p{N}]+)?(?:${pattern})(?![\\p{L}\\p{N}])`,
+    "iu",
+  );
   const name = text.match(nameHeard)?.[0];
   if (name) return text.slice(name.length).replace(/^[\s\p{P}]+/u, "");
 }
-// Close enough for a second look: “Hey, open style”, “Hail the sky” or, from
-// somebody who says it their own way, “Hey, Openski”. A label for a sound, such
-// as “(water splashing)”, isn't.
-const almostName = (text) =>
-  /^[^\p{L}([]*(?:\p{L}{1,5}\W+)?opens?\W*[sckg5]/iu.test(text) ||
-  /^[^\p{L}([]*\p{L}[^([]{0,15}?(?:(?:\b|open)(?:s[ckpt]|5)|n\W?s[ak])/iu.test(
-    text,
+// Close enough to the assistant name for a second look in a noisy room. A label
+// for a sound, such as “(water splashing)”, isn't.
+function almostName(text, assistantName) {
+  if (typeof text !== "string") return false;
+  const trimmed = text.trim();
+  if (!trimmed || /^[^\p{L}\p{N}]*[([]/u.test(trimmed)) return false;
+  const tokens = assistantNameTokens(assistantName);
+  const target = tokens.join("").toLowerCase();
+  if (!target) return false;
+  const withoutGreeting = trimmed.replace(
+    /^[^\p{L}\p{N}]*(?:t?hey|hay|hi|he|hail|here|ok(?:ay)?|pay|say|stay|take)[^\p{L}\p{N}]+/iu,
+    "",
   );
+  const words = (withoutGreeting.match(/[\p{L}\p{N}]+/gu) ?? []).map((w) =>
+    w.toLowerCase(),
+  );
+  if (!words.length) return false;
+  const maxSpan = Math.min(words.length, Math.max(tokens.length, 2));
+  for (let span = 1; span <= maxSpan; span++) {
+    const candidate = words.slice(0, span).join("");
+    const maxLen = Math.max(candidate.length, target.length);
+    if (!maxLen) continue;
+    if (1 - editDistance(candidate, target) / maxLen >= 0.65) return true;
+  }
+  return false;
+}
 // It only says who is meant.
-const onlyName = (text) =>
-  /^\W*(?:hey|hi|ok(?:ay)?)\W+open[ -]?sky\W*$/i.test(text);
-function spoken(input) {
+function onlyName(text, assistantName) {
+  if (typeof text !== "string" || !text.trim()) return false;
+  const pattern = assistantNamePattern(assistantName);
+  const exact = new RegExp(
+    `^[^\\p{L}\\p{N}]*(?:(?:hey|hi|ok(?:ay)?)[^\\p{L}\\p{N}]+)?(?:${pattern})[^\\p{L}\\p{N}]*$`,
+    "iu",
+  );
+  return exact.test(text);
+}
+function spoken(input, assistantName) {
   const text = withoutTrailingPunctuation(input.trim().toLowerCase())
     .trim()
     .replace(/\s+/g, " ");
-  return withoutCommandPrefix(text).replace(/,? please$/, "");
+  return withoutCommandPrefix(text, assistantName).replace(/,? please$/, "");
 }
 // Spanish puts a mark at both ends of an exclamation.
 function sentence(text) {
@@ -131,18 +233,26 @@ const stops = new Set(
 );
 // Somebody in a hurry says it more than once.
 const once = (text) => text.replace(/^(\p{L}.*?)(?:[\s\p{P}]*\1)+$/u, "$1");
-const spokenStop = (text) => stops.has(once(stopText(spoken(text))));
+const spokenStop = (text, assistantName) =>
+  stops.has(once(stopText(spoken(text, assistantName))));
 // “Stop” ends the work first. “Stop listening” always ends listening too.
-const stopsListening = (text) =>
-  spokenStop(text) && /listening|듣기|聆[听聽]/iu.test(text);
-// Opens Opensky's own settings, not the computer's. Whisper has no single way to
-// write the name, and “your settings” is what it always hears.
-const settingsCommand = (text) =>
-  /^(?:hey )?(?:open |show )?open[ -]?s[kp]e?ys? settings?$|^(?:open|show(?: me)?|change) your settings$|^(?:open ?sky|오픈 ?스카이) ?설정(?: ?열어(?: ?줘)?)?$|^(?:打开|打開|開啟)? ?open ?sky ?的? ?(?:设置|設定)$/u.test(
-    withoutTrailingPunctuation(
-      text.normalize("NFKC").toLowerCase().replace(/[’',]/g, ""),
-    ).trim(),
+const stopsListening = (text, assistantName) =>
+  spokenStop(text, assistantName) && /listening|듣기|聆[听聽]/iu.test(text);
+// Opens the assistant's own settings, not the computer's.
+function settingsCommand(text, assistantName) {
+  const pattern = assistantNamePattern(assistantName);
+  const cleaned = withoutTrailingPunctuation(
+    text.normalize("NFKC").toLowerCase().replace(/[’',]/g, ""),
+  ).trim();
+  const dynamic = new RegExp(
+    `^(?:hey )?(?:open |show )?(?:${pattern})s? settings?$` +
+      `|^(?:open|show(?: me)?|change) your settings$` +
+      `|^(?:${pattern}) ?설정(?: ?열어(?: ?줘)?)?$` +
+      `|^(?:打开|打開|開啟)? ?(?:${pattern}) ?的? ?(?:设置|設定)$`,
+    "iu",
   );
+  return dynamic.test(cleaned);
+}
 // An AI that has nothing to add says “Done”, in any language, or names the step
 // that people just watched, such as “Opened Chrome.” Anything else can be an
 // answer, however short: “15”, “Yes” or “Clicked 6 times”.
@@ -223,6 +333,10 @@ function languageCatalog() {
   return catalog;
 }
 module.exports = {
+  DEFAULT_ASSISTANT_NAME,
+  defaultAssistantName,
+  resolveAssistantName,
+  assistantNameTokens,
   languageCatalog,
   nothingToAdd,
   languageInstructions,

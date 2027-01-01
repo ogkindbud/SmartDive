@@ -1,6 +1,7 @@
 const {
   afterName,
   almostName,
+  resolveAssistantName,
   spokenStop,
   whisperLanguage,
 } = require("./languages");
@@ -833,12 +834,14 @@ async function transcribe(wav, request, signal, language, tr, clip) {
   return text;
 }
 // Reads the first two seconds of what somebody says, only to find out if it's
-// “Hey Opensky”. Returns the words after it, or undefined for anything else.
-// The text goes nowhere. Without a list of names Whisper writes what it hears.
-// With “Hey Opensky” in mind it understands the phrase in a noisy room, but also
-// hears it in “Hey, open Skype”, so that only settles what was close already.
-async function heardName(wav, request, signal) {
+// “Hey <assistant_name>” or “<assistant_name>”. Returns the words after it, or
+// undefined for anything else. The text goes nowhere. Without a list of names
+// Whisper writes what it hears. With “Hey <assistant_name>” in mind it
+// understands the phrase in a noisy room, so that only settles what was close
+// already.
+async function heardName(wav, request, signal, assistantName) {
   if (!packaged) return;
+  const name = resolveAssistantName(assistantName);
   const audio = Buffer.from(wav.split(",")[1], "base64");
   if (onlyHiss(audio)) return;
   const url = await ready("whisper", request, signal);
@@ -857,8 +860,7 @@ async function heardName(wav, request, signal) {
       response_format: "json",
       ...(prompt && { prompt }),
     };
-    for (const [name, value] of Object.entries(fields))
-      form.append(name, value);
+    for (const [key, value] of Object.entries(fields)) form.append(key, value);
     const res = await request(url + "/inference", {
       method: "POST",
       body: form,
@@ -870,9 +872,9 @@ async function heardName(wav, request, signal) {
     return typeof text === "string" ? plain(text) : "";
   }
   const text = await read();
-  const words = afterName(text);
-  if (words !== undefined || !almostName(text)) return words;
-  return afterName(await read("Hey Opensky."));
+  const words = afterName(text, name);
+  if (words !== undefined || !almostName(text, name)) return words;
+  return afterName(await read(`Hey ${name}.`), name);
 }
 module.exports = {
   WhisperUnavailable,

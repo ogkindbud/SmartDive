@@ -1,45 +1,477 @@
-/* The bar and the sheet that opens below it. See design/COMPONENTS.md. */
-#bar {
-  --command-height: 42px;
-  border-radius: var(--radius-sheet);
-  margin: 0 auto;
-  overflow: hidden;
-  transition: width var(--motion-move) var(--ease-out);
-  width: 240px;
+/* SmartDive Universe Dock: frameless transparent floating cluster + cosmic glass drawer. */
+html,
+body {
+  background: transparent;
+  margin: 0;
+  padding: 0;
 }
+
+#bar {
+  --audio-level: 0;
+  --command-height: 76px;
+  background: transparent;
+  border-radius: 24px;
+  box-shadow: none;
+  margin: 0 auto;
+  overflow: visible;
+  position: relative;
+  transition: width 260ms var(--ease-out);
+  width: 128px;
+}
+
+#bar.has-panel {
+  background: linear-gradient(
+    158deg,
+    rgba(16, 11, 36, 0.94),
+    rgba(10, 7, 25, 0.96)
+  );
+  border-radius: var(--radius-sheet);
+  box-shadow:
+    inset 0 0 0 1px rgba(168, 85, 247, 0.28),
+    0 14px 36px rgba(4, 2, 16, 0.56);
+  overflow: hidden;
+}
+
+#dock-row {
+  align-items: center;
+  display: flex;
+  gap: 4px;
+  height: var(--command-height);
+  min-height: 76px;
+  padding: 0;
+  width: 100%;
+}
+
+#dock-cluster {
+  align-items: center;
+  display: flex;
+  flex: none;
+  gap: 10px;
+  height: 76px;
+  padding: 10px 9px;
+}
+
+#bar.dragging,
+#bar.dragging #universe-btn,
+#bar.dragging #dock-cluster {
+  cursor: grabbing;
+}
+
+/* =========================================================================
+   Universe Orb (56x56px)
+   ========================================================================= */
+.universe-orb {
+  align-items: center;
+  border-radius: 50%;
+  cursor: grab;
+  display: grid;
+  flex: none;
+  height: 56px;
+  justify-items: center;
+  padding: 0;
+  place-items: center;
+  position: relative;
+  touch-action: none;
+  transition:
+    transform 180ms var(--ease-out),
+    filter 240ms var(--ease-out);
+  width: 56px;
+}
+
+.universe-orb:hover {
+  transform: scale(1.045);
+}
+
+.universe-orb:active {
+  transform: scale(0.96);
+}
+
+.universe-orb:focus-visible {
+  outline: 2px solid #00f5ff;
+  outline-offset: 4px;
+}
+
+/* Ambient cosmic aura halo behind the orb */
+.orb-aura {
+  background: radial-gradient(
+    circle,
+    rgba(0, 245, 255, 0.45) 0%,
+    rgba(168, 85, 247, 0.38) 48%,
+    rgba(236, 72, 153, 0.16) 72%,
+    transparent 86%
+  );
+  border-radius: 50%;
+  filter: blur(7px);
+  inset: -6px;
+  opacity: 0.72;
+  pointer-events: none;
+  position: absolute;
+  transform: scale(0.96);
+  transition:
+    opacity 300ms var(--ease-out),
+    transform 300ms var(--ease-out),
+    filter 300ms var(--ease-out);
+  animation: orb-breathe 4.4s ease-in-out infinite;
+}
+
+/* Iridescent rotating cosmic rim ring */
+.orb-ring {
+  background: conic-gradient(
+    from 0deg,
+    rgba(0, 245, 255, 0.9),
+    rgba(168, 85, 247, 0.85),
+    rgba(236, 72, 153, 0.85),
+    rgba(34, 211, 238, 0.45),
+    rgba(0, 245, 255, 0.9)
+  );
+  border-radius: 50%;
+  inset: -2px;
+  -webkit-mask: radial-gradient(
+    farthest-side,
+    transparent calc(100% - 2.2px),
+    #000 calc(100% - 1.5px)
+  );
+  mask: radial-gradient(
+    farthest-side,
+    transparent calc(100% - 2.2px),
+    #000 calc(100% - 1.5px)
+  );
+  opacity: 0.78;
+  pointer-events: none;
+  position: absolute;
+  animation: cosmic-spin 11s linear infinite;
+  transition: opacity 280ms var(--ease-out);
+}
+
+.orb-svg {
+  border-radius: 50%;
+  box-shadow:
+    0 6px 18px rgba(5, 2, 18, 0.65),
+    inset 0 0 12px rgba(0, 245, 255, 0.25);
+  display: block;
+  height: 56px;
+  pointer-events: none;
+  position: relative;
+  width: 56px;
+  z-index: 1;
+}
+
+.nebula-swirl-a {
+  transform-box: fill-box;
+  transform-origin: 32px 32px;
+  animation: cosmic-spin 18s linear infinite;
+}
+
+.nebula-swirl-b {
+  transform-box: fill-box;
+  transform-origin: 32px 32px;
+  animation: cosmic-spin-reverse 24s linear infinite;
+}
+
+.orb-stars .star {
+  animation: star-twinkle 3.2s ease-in-out infinite;
+}
+.orb-stars .s2 {
+  animation-delay: 0.6s;
+}
+.orb-stars .s3 {
+  animation-delay: 1.3s;
+}
+.orb-stars .s4 {
+  animation-delay: 2.1s;
+}
+.orb-stars .s5 {
+  animation-delay: 0.9s;
+}
+.orb-stars .s6 {
+  animation-delay: 1.7s;
+}
+.orb-stars .s7 {
+  animation-delay: 2.6s;
+}
+
+/* Psychedelic/iridescent mouse pointer parked inside Universe Orb */
+.dock-pointer {
+  height: 24px;
+  left: 52%;
+  opacity: 1;
+  pointer-events: none;
+  position: absolute;
+  top: 52%;
+  transform: translate(-50%, -50%) scale(1);
+  transition:
+    opacity 300ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 340ms cubic-bezier(0.22, 1, 0.36, 1);
+  width: 24px;
+  z-index: 2;
+  animation: pointer-float 3.4s ease-in-out infinite;
+}
+
+/* Driving state: pointer undocks cleanly & orb cosmic swirl intensifies */
+#bar.driving .dock-pointer {
+  animation: none;
+  opacity: 0;
+  transform: translate(-50%, -50%) scale(0.14) rotate(-20deg);
+}
+
+#bar.driving .orb-aura {
+  animation: orb-drive-aura 1.35s ease-in-out infinite;
+  filter: blur(8px);
+  opacity: 1;
+}
+
+#bar.driving .orb-ring {
+  animation-duration: 2.4s;
+  opacity: 1;
+}
+
+#bar.driving .nebula-swirl-a {
+  animation-duration: 4.5s;
+}
+
+#bar.driving .nebula-swirl-b {
+  animation-duration: 6.2s;
+}
+
+#bar.driving .orb-svg {
+  box-shadow:
+    0 0 18px rgba(0, 245, 255, 0.55),
+    0 0 28px rgba(168, 85, 247, 0.45),
+    inset 0 0 14px rgba(236, 72, 153, 0.4);
+}
+
+/* =========================================================================
+   Adjacent Mic Button (44x44px) + Reactive Audio Pulse Ring
+   ========================================================================= */
+.mic-orb {
+  --audio-level: 0;
+  align-items: center;
+  background: radial-gradient(
+    circle at 32% 28%,
+    rgba(49, 27, 146, 0.58),
+    rgba(11, 6, 29, 0.9)
+  );
+  border-radius: 50%;
+  box-shadow:
+    inset 0 0 0 1px rgba(255, 255, 255, 0.18),
+    0 5px 15px rgba(5, 2, 18, 0.52);
+  color: rgba(244, 244, 255, 0.92);
+  cursor: pointer;
+  display: grid;
+  flex: none;
+  height: 44px;
+  justify-items: center;
+  padding: 0;
+  place-items: center;
+  position: relative;
+  transition:
+    transform 180ms var(--ease-out),
+    background 240ms var(--ease-out),
+    box-shadow 240ms var(--ease-out),
+    color 200ms var(--ease-out);
+  width: 44px;
+}
+
+.mic-orb:hover {
+  background: radial-gradient(
+    circle at 32% 28%,
+    rgba(76, 42, 188, 0.72),
+    rgba(15, 9, 38, 0.92)
+  );
+  box-shadow:
+    inset 0 0 0 1px rgba(0, 245, 255, 0.45),
+    0 6px 18px rgba(0, 245, 255, 0.22);
+  color: #ffffff;
+  transform: scale(1.05);
+}
+
+.mic-orb:active {
+  transform: scale(0.95);
+}
+
+.mic-orb:focus-visible {
+  outline: 2px solid #00f5ff;
+  outline-offset: 4px;
+}
+
+.mic-svg {
+  fill: none;
+  height: 19px;
+  pointer-events: none;
+  position: relative;
+  stroke: currentColor;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-width: 1.9;
+  width: 19px;
+  z-index: 2;
+}
+
+.mic-ring-outer,
+.mic-ring-inner {
+  border-radius: 50%;
+  opacity: 0;
+  pointer-events: none;
+  position: absolute;
+  transition:
+    opacity 200ms var(--ease-out),
+    transform 90ms linear;
+}
+
+/* Reactive outer audio glow pulse ring */
+.mic-ring-outer {
+  background: radial-gradient(
+    circle,
+    rgba(0, 245, 255, 0.55) 35%,
+    rgba(168, 85, 247, 0.45) 68%,
+    rgba(236, 72, 153, 0) 100%
+  );
+  filter: blur(5px);
+  inset: -6px;
+  z-index: 0;
+}
+
+/* Crisp spinning iridescent halo ring */
+.mic-ring-inner {
+  background: conic-gradient(
+    from 0deg,
+    #00f5ff,
+    #a855f7,
+    #ec4899,
+    #22d3ee,
+    #00f5ff
+  );
+  inset: -3px;
+  -webkit-mask: radial-gradient(
+    farthest-side,
+    transparent calc(100% - 2.4px),
+    #000 calc(100% - 1.5px)
+  );
+  mask: radial-gradient(
+    farthest-side,
+    transparent calc(100% - 2.4px),
+    #000 calc(100% - 1.5px)
+  );
+  z-index: 1;
+}
+
+/* Voice Live Active state */
+.mic-orb.voice-live,
+#bar.voice-live .mic-orb {
+  background: radial-gradient(
+    circle at 32% 28%,
+    rgba(0, 245, 255, 0.34),
+    rgba(168, 85, 247, 0.42) 55%,
+    rgba(14, 8, 36, 0.94)
+  );
+  box-shadow:
+    inset 0 0 0 1px rgba(0, 245, 255, 0.72),
+    0 0 calc(10px + var(--audio-level, 0) * 14px) rgba(0, 245, 255, 0.62),
+    0 0 calc(14px + var(--audio-level, 0) * 18px) rgba(168, 85, 247, 0.42);
+  color: #e0fbff;
+}
+
+.mic-orb.voice-live .mic-ring-outer,
+#bar.voice-live .mic-ring-outer {
+  animation: mic-breathe 2.2s ease-in-out infinite;
+  opacity: calc(0.45 + var(--audio-level, 0) * 0.55);
+  transform: scale(calc(0.98 + var(--audio-level, 0) * 0.32));
+}
+
+.mic-orb.voice-live .mic-ring-inner,
+#bar.voice-live .mic-ring-inner {
+  animation: cosmic-spin 3.2s linear infinite;
+  opacity: calc(0.75 + var(--audio-level, 0) * 0.25);
+  transform: scale(calc(1 + var(--audio-level, 0) * 0.08));
+}
+
+/* =========================================================================
+   Translucent Cosmic Glass Text Drawer (#drawer)
+   ========================================================================= */
+.drawer {
+  align-items: center;
+  background: linear-gradient(
+    135deg,
+    rgba(18, 12, 42, 0.9),
+    rgba(10, 6, 28, 0.93)
+  );
+  border-radius: 23px;
+  box-shadow:
+    inset 0 0 0 1px rgba(168, 85, 247, 0.36),
+    inset 0 1px 0 rgba(0, 245, 255, 0.2),
+    0 8px 24px rgba(5, 2, 18, 0.48);
+  display: flex;
+  flex: 1;
+  height: 46px;
+  margin-right: 8px;
+  min-width: 0;
+  overflow: hidden;
+  transition:
+    box-shadow 180ms var(--ease-out),
+    background 180ms var(--ease-out);
+  animation: drawer-in 210ms var(--ease-out);
+}
+
+.drawer:focus-within {
+  box-shadow:
+    inset 0 0 0 1.5px rgba(0, 245, 255, 0.55),
+    0 8px 26px rgba(5, 2, 18, 0.56);
+}
+
+#bar.has-panel .drawer {
+  background: rgba(255, 255, 255, 0.06);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.14);
+}
+
 #command {
   align-items: center;
   display: flex;
-  gap: 9px;
-  height: var(--command-height);
-  padding: 0 6px 0 7px;
+  flex: 1;
+  gap: 6px;
+  height: 100%;
+  min-width: 0;
+  padding: 0 7px 0 13px;
 }
-#command img {
-  -webkit-app-region: drag;
-  border-radius: var(--radius-small);
-  flex: none;
-  height: 28px;
-  width: 28px;
-}
+
 #prompt {
   background: none;
   border: 0;
+  color: #ffffff;
   flex: 1;
+  font-size: var(--size-label);
   min-width: 0;
   outline: 0;
   text-overflow: ellipsis;
   user-select: text;
 }
+
 #prompt::placeholder {
-  color: var(--color-text-3);
+  color: rgba(214, 212, 255, 0.58);
   opacity: 1;
 }
-/* While Opensky listens or is paused, the first key already goes in here. */
+
 .unseen #prompt {
   opacity: 0;
   position: absolute;
   width: 0;
 }
+
+.status-pill {
+  background: rgba(0, 245, 255, 0.12);
+  border: 1px solid rgba(0, 245, 255, 0.28);
+  border-radius: 999px;
+  color: #a5f3fc;
+  flex: none;
+  font-size: 11px;
+  font-weight: 560;
+  line-height: 1.25;
+  max-width: 86px;
+  overflow: hidden;
+  padding: 3px 8px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 #words {
   flex: 1;
   letter-spacing: -0.01em;
@@ -48,17 +480,21 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
 #wave {
   flex: none;
-  height: 26px;
-  width: 104px;
+  height: 24px;
+  width: 84px;
 }
+
 .listening:not(.heard) #wave {
   flex: 1;
 }
+
 .heard #wave {
-  width: 56px;
+  width: 48px;
 }
+
 #rec {
   background: var(--color-stop);
   border-radius: 50%;
@@ -67,28 +503,38 @@
   margin: 0 2px;
   width: 9px;
 }
-/* Always in the Tab order, but it takes no room until it’s needed. Then it
-   takes room from the field, so the bar and the microphone stay put. */
+
 #gear {
-  margin-left: -9px;
-  opacity: 0;
-  overflow: hidden;
+  background: rgba(255, 255, 255, 0.08);
+  color: rgba(236, 232, 255, 0.88);
+  flex: none;
+  height: 28px;
+  opacity: 0.92;
   transition:
-    margin var(--motion-quick) var(--ease-out),
-    opacity var(--motion-quick),
-    width var(--motion-quick) var(--ease-out);
-  width: 0;
+    background var(--motion-quick),
+    color var(--motion-quick),
+    opacity var(--motion-quick);
+  width: 28px;
 }
-.wide #gear,
-#gear:focus-visible {
-  margin-left: 0;
+
+#gear:hover {
+  background: rgba(168, 85, 247, 0.28);
+  color: #ffffff;
   opacity: 1;
-  width: 30px;
 }
+
+#drawer .rnd {
+  height: 28px;
+  width: 28px;
+}
+
 #carry {
   white-space: nowrap;
 }
 
+/* =========================================================================
+   Sheet & Settings Panels (Preserved compatibility with settings.js)
+   ========================================================================= */
 #sheet,
 #settings {
   max-height: calc(var(--room) - var(--command-height));
@@ -96,18 +542,20 @@
   overscroll-behavior: contain;
   padding: 4px 16px 16px;
 }
+
 #settings {
-  /* Each page restores its own scroll position when its contents change. */
   overflow-anchor: none;
   padding-bottom: 8px;
 }
-/* The same page change hides the command and frees its space for the list. */
+
 #bar.paged {
   --command-height: 0px;
 }
-.paged #command {
+
+.paged #dock-row {
   display: none;
 }
+
 .head {
   align-items: center;
   background: inherit;
@@ -119,15 +567,19 @@
   letter-spacing: -0.012em;
   margin-left: -8px;
 }
+
 .head > span {
   flex: 1;
 }
+
 .head .rnd {
   background: none;
 }
+
 .head .rnd:hover {
   background: var(--color-fill);
 }
+
 .reply {
   line-height: 1.45;
   max-height: 262px;
@@ -135,20 +587,25 @@
   overflow-wrap: anywhere;
   user-select: text;
 }
+
 .reply > * + * {
   margin-top: 10px;
 }
+
 .reply ol,
 .reply ul {
   padding-left: 24px;
 }
+
 .reply li + li {
   margin-top: 4px;
 }
+
 .reply a {
   color: var(--color-ice);
   cursor: pointer;
 }
+
 .cmds > div {
   border-top: 1px solid var(--color-line);
   display: flex;
@@ -156,9 +613,11 @@
   gap: 12px;
   padding: 8px 0;
 }
+
 .cmds > div:first-child {
   border: 0;
 }
+
 .cmds span {
   color: var(--color-text-2);
   font-size: var(--size-caption);
@@ -166,12 +625,305 @@
   margin-left: auto;
   text-align: right;
 }
+
 .problem {
   color: var(--color-warn);
   font-size: var(--size-caption);
   padding: 6px 0 8px;
 }
-/* Focus moves to the title when a page opens. It isn't a control. */
+
 .head [role="heading"]:focus {
   outline: none;
+}
+
+/* =========================================================================
+   Cosmic Keyframes
+   ========================================================================= */
+@keyframes cosmic-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes cosmic-spin-reverse {
+  to {
+    transform: rotate(-360deg);
+  }
+}
+
+@keyframes orb-breathe {
+  0%,
+  100% {
+    opacity: 0.64;
+    transform: scale(0.94);
+  }
+  50% {
+    opacity: 0.88;
+    transform: scale(1.04);
+  }
+}
+
+@keyframes orb-drive-aura {
+  0%,
+  100% {
+    opacity: 0.82;
+    transform: scale(0.98);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.12);
+  }
+}
+
+@keyframes star-twinkle {
+  0%,
+  100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+@keyframes pointer-float {
+  0%,
+  100% {
+    transform: translate(-50%, -50%) translateY(0px) scale(1);
+  }
+  50% {
+    transform: translate(-50%, -50%) translateY(-2px) scale(1.03);
+  }
+}
+
+@keyframes mic-breathe {
+  0%,
+  100% {
+    filter: blur(5px) brightness(0.95);
+  }
+  50% {
+    filter: blur(6.5px) brightness(1.22);
+  }
+}
+
+@keyframes drawer-in {
+  from {
+    opacity: 0;
+    transform: translateX(-8px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+}
+
+/* First-boot encrypted Gemini API key prompt */
+.api-key-sheet {
+  backdrop-filter: blur(20px) saturate(160%);
+  -webkit-backdrop-filter: blur(20px) saturate(160%);
+  background: rgba(14, 10, 32, 0.92);
+  border: 1px solid rgba(0, 245, 255, 0.28);
+  border-radius: 16px;
+  box-shadow:
+    0 12px 32px rgba(5, 3, 18, 0.65),
+    0 0 18px rgba(168, 85, 247, 0.22);
+  color: #f8fafc;
+  margin-top: 8px;
+  padding: 14px 16px 15px;
+}
+.api-key-sheet[hidden] {
+  display: none;
+}
+.api-key-head {
+  align-items: center;
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.api-key-title {
+  font-size: 14px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+.api-key-link {
+  background: none;
+  border: 0;
+  color: #38bdf8;
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 550;
+  padding: 2px 4px;
+}
+.api-key-link:hover {
+  color: #7dd3fc;
+  text-decoration: underline;
+}
+.api-key-desc {
+  color: rgba(226, 232, 240, 0.8);
+  font-size: 12px;
+  line-height: 1.4;
+  margin: 0 0 10px;
+}
+.api-key-desc code {
+  background: rgba(255, 255, 255, 0.08);
+  border-radius: 4px;
+  color: #a5f3fc;
+  font-size: 11px;
+  padding: 1px 4px;
+}
+.api-key-field {
+  align-items: center;
+  background: rgba(255, 255, 255, 0.07);
+  border: 1px solid rgba(168, 85, 247, 0.35);
+  border-radius: 10px;
+  display: flex;
+  gap: 6px;
+  padding: 4px 6px 4px 10px;
+}
+.api-key-field:focus-within {
+  border-color: #00f5ff;
+  box-shadow: 0 0 0 2px rgba(0, 245, 255, 0.2);
+}
+#api-key-input {
+  background: transparent;
+  border: 0;
+  color: #ffffff;
+  flex: 1;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 12.5px;
+  min-width: 0;
+  outline: 0;
+  padding: 4px 0;
+  user-select: text;
+}
+#api-key-input::placeholder {
+  color: rgba(226, 232, 240, 0.45);
+}
+.api-key-toggle {
+  background: rgba(255, 255, 255, 0.08);
+  border: 0;
+  border-radius: 7px;
+  color: #e2e8f0;
+  cursor: pointer;
+  font-size: 11px;
+  padding: 4px 8px;
+}
+.api-key-toggle:hover {
+  background: rgba(255, 255, 255, 0.16);
+}
+.api-key-error {
+  color: #fda4af;
+  font-size: 11.5px;
+  margin: 7px 0 0;
+}
+.api-key-actions {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+  margin-top: 10px;
+}
+.api-key-btn {
+  border: 0;
+  border-radius: 9px;
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 7px 12px;
+}
+.api-key-btn.sec {
+  background: rgba(255, 255, 255, 0.1);
+  color: #e2e8f0;
+}
+.api-key-btn.sec:hover {
+  background: rgba(255, 255, 255, 0.18);
+}
+.api-key-btn.pri {
+  background: linear-gradient(135deg, #00f5ff 0%, #a855f7 55%, #ec4899 100%);
+  color: #090517;
+}
+.api-key-btn.pri:hover {
+  filter: brightness(1.08);
+}
+.api-key-btn:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+/* Voice Mode Picker (Conversation vs One-Time Entry) */
+.voice-mode-sheet {
+  backdrop-filter: blur(20px) saturate(160%);
+  -webkit-backdrop-filter: blur(20px) saturate(160%);
+  background: rgba(14, 10, 32, 0.92);
+  border: 1px solid rgba(168, 85, 247, 0.34);
+  border-radius: 16px;
+  box-shadow:
+    0 12px 30px rgba(5, 3, 18, 0.65),
+    0 0 18px rgba(0, 245, 255, 0.18);
+  color: #f8fafc;
+  margin-top: 8px;
+  padding: 10px 12px 12px;
+}
+.voice-mode-sheet[hidden] {
+  display: none;
+}
+.voice-mode-head {
+  color: rgba(226, 232, 240, 0.78);
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.04em;
+  margin-bottom: 8px;
+  text-transform: uppercase;
+}
+.voice-mode-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.voice-mode-card {
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 11px;
+  color: #f8fafc;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 9px 11px;
+  text-align: left;
+  transition:
+    background 160ms ease,
+    border-color 160ms ease,
+    transform 120ms ease;
+}
+.voice-mode-card:hover {
+  transform: translateY(-1px);
+}
+.voice-mode-card.convo:hover {
+  background: rgba(168, 85, 247, 0.22);
+  border-color: rgba(192, 132, 252, 0.7);
+}
+.voice-mode-card.once:hover {
+  background: rgba(0, 245, 255, 0.16);
+  border-color: rgba(0, 245, 255, 0.65);
+}
+.voice-mode-title {
+  font-size: 13px;
+  font-weight: 650;
+}
+.voice-mode-card.convo .voice-mode-title {
+  color: #e9d5ff;
+}
+.voice-mode-card.once .voice-mode-title {
+  color: #a5f3fc;
+}
+.voice-mode-sub {
+  color: rgba(226, 232, 240, 0.74);
+  font-size: 11.5px;
+  line-height: 1.3;
+}
+#bar.voice-conversation .mic-orb {
+  border-color: rgba(192, 132, 252, 0.92);
+  box-shadow:
+    0 0 18px rgba(168, 85, 247, 0.75),
+    0 0 32px rgba(0, 245, 255, 0.4);
 }

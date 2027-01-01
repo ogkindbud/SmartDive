@@ -6,60 +6,352 @@
       http-equiv="Content-Security-Policy"
       content="default-src 'self'; media-src 'self' blob:; style-src 'self' 'unsafe-inline'"
     />
-    <title>Opensky</title>
+    <title>SmartDive</title>
     <link rel="stylesheet" href="tokens.css" />
     <link rel="stylesheet" href="ui.css" />
     <link rel="stylesheet" href="bar.css" />
   </head>
   <body>
-    <main id="bar" class="surface">
-      <form id="command">
-        <img src="../assets/icon.svg" alt="" title="Drag to move Opensky" />
-        <canvas id="wave" hidden></canvas>
-        <i id="rec" hidden></i>
-        <input
-          id="prompt"
-          dir="auto"
-          placeholder="Ask Opensky…"
-          autocomplete="off"
-          spellcheck="false"
-          aria-label="Ask Opensky"
-        />
-        <span id="words" dir="auto" hidden></span>
-        <i id="mark" class="st" hidden></i>
-        <button id="carry" type="button" class="btn pri sm" hidden>
-          Carry on
-        </button>
-        <button
-          id="gear"
-          type="button"
-          class="rnd"
-          title="Settings"
-          aria-label="Settings"
-        ></button>
-        <button
-          id="close-reply"
-          type="button"
-          class="rnd"
-          title="Close"
-          aria-label="Close"
-          hidden
-        ></button>
-        <button
-          id="go"
-          class="rnd mic"
-          title="Start listening"
-          aria-label="Start listening"
-        ></button>
-        <button
-          id="stop"
-          type="button"
-          class="rnd stop"
-          title="Stop"
-          aria-label="Stop"
-          hidden
-        ></button>
-      </form>
+    <main id="bar" class="dock">
+      <div id="dock-row">
+        <div id="dock-cluster">
+          <button
+            id="universe-btn"
+            type="button"
+            class="universe-orb"
+            title="Click to type · Drag to move SmartDive"
+            aria-label="SmartDive Universe Dock"
+            aria-expanded="false"
+          >
+            <span class="orb-aura" aria-hidden="true"></span>
+            <span class="orb-ring" aria-hidden="true"></span>
+            <svg class="orb-svg" viewBox="0 0 64 64" aria-hidden="true">
+              <defs>
+                <radialGradient id="nebula-core" cx="42%" cy="38%" r="65%">
+                  <stop offset="0%" stop-color="#311b92" />
+                  <stop offset="48%" stop-color="#170a3c" />
+                  <stop offset="100%" stop-color="#0b061d" />
+                </radialGradient>
+                <radialGradient id="nebula-cyan" cx="28%" cy="30%" r="55%">
+                  <stop offset="0%" stop-color="#00f5ff" stop-opacity="0.92" />
+                  <stop offset="55%" stop-color="#00f5ff" stop-opacity="0.18" />
+                  <stop offset="100%" stop-color="#00f5ff" stop-opacity="0" />
+                </radialGradient>
+                <radialGradient id="nebula-violet" cx="72%" cy="36%" r="56%">
+                  <stop offset="0%" stop-color="#a855f7" stop-opacity="0.9" />
+                  <stop offset="58%" stop-color="#7c3aed" stop-opacity="0.22" />
+                  <stop offset="100%" stop-color="#311b92" stop-opacity="0" />
+                </radialGradient>
+                <radialGradient id="nebula-pink" cx="62%" cy="74%" r="54%">
+                  <stop offset="0%" stop-color="#ec4899" stop-opacity="0.88" />
+                  <stop offset="55%" stop-color="#a855f7" stop-opacity="0.2" />
+                  <stop offset="100%" stop-color="#0b061d" stop-opacity="0" />
+                </radialGradient>
+                <linearGradient
+                  id="orb-rim-grad"
+                  x1="0%"
+                  y1="0%"
+                  x2="100%"
+                  y2="100%"
+                >
+                  <stop offset="0%" stop-color="#00f5ff" />
+                  <stop offset="35%" stop-color="#a855f7" />
+                  <stop offset="70%" stop-color="#ec4899" />
+                  <stop offset="100%" stop-color="#22d3ee" />
+                </linearGradient>
+                <linearGradient
+                  id="swirl-arm"
+                  x1="0%"
+                  y1="0%"
+                  x2="100%"
+                  y2="100%"
+                >
+                  <stop offset="0%" stop-color="#00f5ff" stop-opacity="0.85" />
+                  <stop offset="50%" stop-color="#a855f7" stop-opacity="0.65" />
+                  <stop offset="100%" stop-color="#ec4899" stop-opacity="0" />
+                </linearGradient>
+                <clipPath id="orb-clip">
+                  <circle cx="32" cy="32" r="28" />
+                </clipPath>
+              </defs>
+              <g clip-path="url(#orb-clip)">
+                <circle cx="32" cy="32" r="28" fill="url(#nebula-core)" />
+                <g class="nebula-swirl-a">
+                  <circle cx="22" cy="22" r="24" fill="url(#nebula-cyan)" />
+                  <circle cx="44" cy="24" r="24" fill="url(#nebula-violet)" />
+                  <circle cx="38" cy="46" r="23" fill="url(#nebula-pink)" />
+                  <path
+                    d="M12 36 C18 16, 44 12, 52 28 C46 20, 26 22, 18 38 Z"
+                    fill="url(#swirl-arm)"
+                    opacity="0.58"
+                  />
+                </g>
+                <g class="nebula-swirl-b">
+                  <path
+                    d="M52 28 C46 48, 20 52, 12 36 C20 44, 38 42, 46 26 Z"
+                    fill="url(#swirl-arm)"
+                    opacity="0.5"
+                  />
+                  <ellipse
+                    cx="32"
+                    cy="32"
+                    rx="18"
+                    ry="8"
+                    transform="rotate(-28 32 32)"
+                    fill="url(#nebula-cyan)"
+                    opacity="0.34"
+                  />
+                </g>
+                <g class="orb-stars">
+                  <circle class="star s1" cx="18" cy="19" r="1.2" fill="#ffffff" />
+                  <circle class="star s2" cx="46" cy="17" r="1.0" fill="#a5f3fc" />
+                  <circle class="star s3" cx="49" cy="36" r="1.3" fill="#fbcfe8" />
+                  <circle class="star s4" cx="20" cy="45" r="0.95" fill="#e9d5ff" />
+                  <circle class="star s5" cx="34" cy="13" r="0.85" fill="#ffffff" />
+                  <circle class="star s6" cx="38" cy="50" r="1.1" fill="#67e8f9" />
+                  <circle class="star s7" cx="13" cy="31" r="0.8" fill="#ffffff" />
+                </g>
+                <ellipse
+                  cx="26"
+                  cy="16"
+                  rx="14"
+                  ry="7"
+                  fill="#ffffff"
+                  opacity="0.14"
+                  transform="rotate(-18 26 16)"
+                />
+              </g>
+              <circle
+                cx="32"
+                cy="32"
+                r="28"
+                fill="none"
+                stroke="url(#orb-rim-grad)"
+                stroke-width="1.6"
+                opacity="0.92"
+              />
+            </svg>
+            <svg
+              id="dock-pointer"
+              class="dock-pointer"
+              viewBox="0 0 28 28"
+              aria-hidden="true"
+            >
+              <defs>
+                <linearGradient
+                  id="pointer-holo"
+                  x1="0%"
+                  y1="0%"
+                  x2="100%"
+                  y2="100%"
+                >
+                  <stop offset="0%" stop-color="#00f5ff">
+                    <animate
+                      attributeName="stop-color"
+                      values="#00f5ff;#a855f7;#ec4899;#facc15;#22d3ee;#00f5ff"
+                      dur="5s"
+                      repeatCount="indefinite"
+                    />
+                  </stop>
+                  <stop offset="28%" stop-color="#a855f7">
+                    <animate
+                      attributeName="stop-color"
+                      values="#a855f7;#ec4899;#facc15;#22d3ee;#00f5ff;#a855f7"
+                      dur="5s"
+                      repeatCount="indefinite"
+                    />
+                  </stop>
+                  <stop offset="56%" stop-color="#ec4899">
+                    <animate
+                      attributeName="stop-color"
+                      values="#ec4899;#facc15;#22d3ee;#00f5ff;#a855f7;#ec4899"
+                      dur="5s"
+                      repeatCount="indefinite"
+                    />
+                  </stop>
+                  <stop offset="80%" stop-color="#facc15">
+                    <animate
+                      attributeName="stop-color"
+                      values="#facc15;#22d3ee;#00f5ff;#a855f7;#ec4899;#facc15"
+                      dur="5s"
+                      repeatCount="indefinite"
+                    />
+                  </stop>
+                  <stop offset="100%" stop-color="#22d3ee">
+                    <animate
+                      attributeName="stop-color"
+                      values="#22d3ee;#00f5ff;#a855f7;#ec4899;#facc15;#22d3ee"
+                      dur="5s"
+                      repeatCount="indefinite"
+                    />
+                  </stop>
+                </linearGradient>
+                <filter
+                  id="pointer-glow"
+                  x="-30%"
+                  y="-30%"
+                  width="160%"
+                  height="160%"
+                >
+                  <feDropShadow
+                    dx="0"
+                    dy="1"
+                    stdDeviation="1.35"
+                    flood-color="#00f5ff"
+                    flood-opacity="0.72"
+                  />
+                </filter>
+              </defs>
+              <path
+                d="M6.5 4.2 L21.8 14.3 L14.5 15.8 L17.9 22.8 L14.7 24.3 L11.3 17.2 L6.5 21.3 Z"
+                fill="url(#pointer-holo)"
+                stroke="#ffffff"
+                stroke-width="1.35"
+                stroke-linejoin="round"
+                filter="url(#pointer-glow)"
+              />
+            </svg>
+          </button>
+
+          <button
+            id="mic-btn"
+            type="button"
+            class="mic-orb"
+            title="Toggle Gemini Live Voice"
+            aria-label="Toggle Gemini Live Voice"
+            aria-pressed="false"
+          >
+            <span class="mic-ring-outer" aria-hidden="true"></span>
+            <span class="mic-ring-inner" aria-hidden="true"></span>
+            <svg class="mic-svg" viewBox="0 0 24 24" aria-hidden="true">
+              <rect x="9" y="3" width="6" height="11" rx="3" />
+              <path d="M5.5 10.5a6.5 6.5 0 0 0 13 0M12 17v3.5M9 20.5h6" />
+            </svg>
+          </button>
+        </div>
+
+        <div id="drawer" class="drawer" hidden>
+          <form id="command">
+            <canvas id="wave" hidden></canvas>
+            <i id="rec" hidden></i>
+            <input
+              id="prompt"
+              dir="auto"
+              placeholder="Ask SmartDive…"
+              autocomplete="off"
+              spellcheck="false"
+              aria-label="Ask SmartDive"
+            />
+            <span id="words" dir="auto" hidden></span>
+            <span id="status-pill" class="status-pill" hidden></span>
+            <i id="mark" class="st" hidden></i>
+            <button id="carry" type="button" class="btn pri sm" hidden>
+              Carry on
+            </button>
+            <button
+              id="gear"
+              type="button"
+              class="rnd"
+              title="Settings"
+              aria-label="Settings"
+            ></button>
+            <button
+              id="close-reply"
+              type="button"
+              class="rnd"
+              title="Close"
+              aria-label="Close"
+              hidden
+            ></button>
+            <button
+              id="go"
+              class="rnd mic"
+              title="Send"
+              aria-label="Send"
+              hidden
+            ></button>
+            <button
+              id="stop"
+              type="button"
+              class="rnd stop"
+              title="Stop"
+              aria-label="Stop"
+              hidden
+            ></button>
+          </form>
+        </div>
+      </div>
+      <section id="voice-mode-sheet" class="voice-mode-sheet" hidden>
+        <div class="voice-mode-head">Choose Voice Mode</div>
+        <div class="voice-mode-grid">
+          <button
+            id="voice-mode-convo"
+            type="button"
+            class="voice-mode-card convo"
+          >
+            <span class="voice-mode-title">Conversation Mode</span>
+            <span class="voice-mode-sub"
+              >Stay live for continuous back-and-forth until Mic or Esc</span
+            >
+          </button>
+          <button
+            id="voice-mode-once"
+            type="button"
+            class="voice-mode-card once"
+          >
+            <span class="voice-mode-title">One-Time Entry</span>
+            <span class="voice-mode-sub"
+              >Single spoken command, then return to standby</span
+            >
+          </button>
+        </div>
+      </section>
+      <section id="api-key-sheet" class="api-key-sheet" hidden>
+        <div class="api-key-head">
+          <strong class="api-key-title">Connect Gemini Live</strong>
+          <button
+            id="api-key-link"
+            type="button"
+            class="api-key-link"
+            title="Open Google AI Studio to get a free API key"
+          >
+            Get free key
+          </button>
+        </div>
+        <p class="api-key-desc">
+          Paste your Google Gemini API key. It is encrypted locally with Windows
+          DPAPI and saved to <code>smartdive.key</code>.
+        </p>
+        <form id="api-key-form" class="api-key-form">
+          <div class="api-key-field">
+            <input
+              id="api-key-input"
+              type="password"
+              placeholder="AIzaSy…"
+              autocomplete="off"
+              spellcheck="false"
+              aria-label="Google Gemini API key"
+            />
+            <button
+              id="api-key-toggle"
+              type="button"
+              class="api-key-toggle"
+              aria-label="Show API key"
+            >
+              Show
+            </button>
+          </div>
+          <p id="api-key-error" class="api-key-error" hidden></p>
+          <div class="api-key-actions">
+            <button id="api-key-later" type="button" class="api-key-btn sec">
+              Later
+            </button>
+            <button id="api-key-save" type="submit" class="api-key-btn pri">
+              Save &amp; Encrypt
+            </button>
+          </div>
+        </form>
+      </section>
       <section id="sheet" hidden></section>
       <section id="settings" hidden></section>
     </main>

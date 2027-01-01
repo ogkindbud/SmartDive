@@ -7,6 +7,7 @@ const { EventEmitter } = require("node:events");
 const { Wake } = require("../app/wake");
 const { afterName, almostName, onlyName } = require("../app/languages");
 const { heardName, usePackagedWhisper } = require("../app/local-services");
+const { setOption, getAssistantName } = require("../app/options");
 const { wave } = require("../app/speech");
 
 // 20 ms of a voice, of a quiet room or, with a mark, of one that can be found
@@ -41,33 +42,44 @@ function waiting(answers = [""]) {
   return { wake, reads, push, heard: () => heard };
 }
 
-test("only “Hey Opensky” at the beginning counts", () => {
+test("only “Hey <assistant_name>” or “<assistant_name>” at the beginning counts", () => {
   for (const [text, rest] of [
-    ["Hey Opensky", ""],
-    ["Hey, Open Sky!", ""],
-    ["hey open sky, open Chrome.", "open Chrome."],
-    ["Okay Opensky. Scroll down.", "Scroll down."],
+    ["SmartDive", ""],
+    ["Smart Dive", ""],
+    ["Hey SmartDive", ""],
+    ["Hey, Smart Dive!", ""],
+    ["hey smart dive, open Chrome.", "open Chrome."],
+    ["Hey Smart-Dive open notepad", "open notepad"],
+    ["Okay SmartDive. Scroll down.", "Scroll down."],
     // How it reads in a noisy room or with an accent.
-    ["They open sky, stop!", "stop!"],
-    ["He opens sky what's the weather like?", "what's the weather like?"],
-    ["He opened sky.", ""],
+    ["They smart dive, stop!", "stop!"],
+    ["He smart dive what's the weather like?", "what's the weather like?"],
   ])
     assert.equal(afterName(text), rest, text);
   for (const text of [
     "",
+    "Hey Opensky",
+    "Hey, Open Sky!",
+    "SmartDiver open notepad",
     "Hey, open Skype",
     "Hey! Open Spotify!",
     "Hey, open the door",
-    "Under the open sky",
-    "The open sky",
-    "Hey, look at the open sky",
-    "Open Sky Settings",
+    "Under the smart dive",
+    "The smart dive",
+    "Hey, look at SmartDive",
     "Hey Siri!",
     "Hey, how are you?",
-    "The airline has an open skies agreement",
   ])
     assert.equal(afterName(text), undefined, text);
-  for (const text of ["Hey, open spy!", "Hail the Sky.", "Hey, Openski!"])
+  // Dynamic assistant_name override works for any custom name.
+  assert.equal(afterName("Hey Nova, scroll down", "Nova"), "scroll down");
+  assert.equal(afterName("Nova open Chrome", "Nova"), "open Chrome");
+  assert.equal(afterName("Hey, Open Sky! stop", "OpenSky"), "stop");
+  assert.equal(
+    afterName("Hey Jarvis, open settings", { assistantName: "Jarvis" }),
+    "open settings",
+  );
+  for (const text of ["Hey, smart drive!", "Hey, smart die!", "Smartfive!"])
     assert(almostName(text), text);
   for (const text of [
     "(water splashing)",
@@ -77,17 +89,34 @@ test("only “Hey Opensky” at the beginning counts", () => {
     "Hey, open the door",
   ])
     assert(!almostName(text), text);
-  assert(onlyName("Hey Opensky."));
-  assert(onlyName("Hey, Open Sky!"));
-  for (const text of ["Hey Opensky, stop", "Take open sky", "Opensky settings"])
+  assert(almostName("Hey, open spy!", "OpenSky"));
+  assert(onlyName("SmartDive"));
+  assert(onlyName("Smart Dive!"));
+  assert(onlyName("Hey SmartDive."));
+  assert(onlyName("Hey, Smart Dive!"));
+  assert(onlyName("Hey Nova!", "Nova"));
+  assert(!onlyName("Hey Opensky."));
+  for (const text of [
+    "Hey SmartDive, stop",
+    "Take smart dive",
+    "SmartDive settings",
+  ])
     assert(!onlyName(text), text);
+  // Options validate and store assistantName / assistant_name cleanly.
+  assert.equal(getAssistantName({}), "SmartDive");
+  const updated = setOption({}, "assistantName", "  Nova  ");
+  assert.equal(updated.assistantName, "Nova");
+  assert.equal(getAssistantName(updated), "Nova");
+  const snake = setOption({}, "assistant_name", "Smart Dive");
+  assert.equal(getAssistantName(snake), "Smart Dive");
+  assert.throws(() => setOption({}, "assistantName", "   "));
 });
 
 test("the beginning is read on this computer, and once more only if it's close", async (t) => {
   t.after(() => usePackagedWhisper(null));
   const audio = wave(Buffer.concat(Array(60).fill(block(3000))), 16000);
   const asked = [];
-  const hear = (...texts) => {
+  const hear = (texts, assistantName) => {
     asked.length = 0;
     return heardName(
       audio,
@@ -96,23 +125,32 @@ test("the beginning is read on this computer, and once more only if it's close",
         return Response.json({ text: texts[asked.length - 1] });
       },
       new AbortController().signal,
+      assistantName,
     );
   };
   usePackagedWhisper(null);
-  assert.equal(await hear("Hey Opensky"), undefined);
+  assert.equal(await hear(["Hey SmartDive"]), undefined);
   assert.equal(asked.length, 0, "only with the speech program of the app");
   usePackagedWhisper({ start: async () => "http://127.0.0.1:1/secret" });
-  assert.equal(await hear(" Hey open sky, open Chrome.\n"), "open Chrome.");
+  assert.equal(await hear([" Hey smart dive, open Chrome.\n"]), "open Chrome.");
   assert.deepEqual(asked, [
     ["http://127.0.0.1:1/secret/inference", null, "en"],
   ]);
-  assert.equal(await hear("Hey, open spy!", "Hey Opensky."), "");
+  assert.equal(await hear(["Hey, smart drive!", "Hey SmartDive."]), "");
   assert.deepEqual(
     asked.map(([, prompt]) => prompt),
-    [null, "Hey Opensky."],
+    [null, "Hey SmartDive."],
   );
-  assert.equal(await hear("Hey! Open Spotify!", "Hey OpenSpotify."), undefined);
-  assert.equal(await hear("Did you see the game?"), undefined);
+  assert.equal(await hear(["Hey, open spy!", "Hey OpenSky."], "OpenSky"), "");
+  assert.deepEqual(
+    asked.map(([, prompt]) => prompt),
+    [null, "Hey OpenSky."],
+  );
+  assert.equal(
+    await hear(["Hey! Open Spotify!", "Hey OpenSpotify."]),
+    undefined,
+  );
+  assert.equal(await hear(["Did you see the game?"]), undefined);
   assert.equal(asked.length, 1);
 });
 

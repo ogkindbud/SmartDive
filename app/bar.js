@@ -2,12 +2,47 @@ const $ = (id) => document.getElementById(id);
 const input = $("prompt");
 const panel = $("bar");
 const closeReply = $("close-reply");
+const universeBtn = $("universe-btn");
+const dockCluster = $("dock-cluster");
+const dockPointer = $("dock-pointer");
+const micBtn = $("mic-btn");
+const drawer = $("drawer");
+const statusPill = $("status-pill");
+const apiKeySheet = $("api-key-sheet");
+const apiKeyForm = $("api-key-form");
+const apiKeyInput = $("api-key-input");
+const apiKeyToggle = $("api-key-toggle");
+const apiKeyError = $("api-key-error");
+const apiKeyLater = $("api-key-later");
+const apiKeySave = $("api-key-save");
+const apiKeyLink = $("api-key-link");
+const voiceModeSheet = $("voice-mode-sheet");
+const voiceModeConvo = $("voice-mode-convo");
+const voiceModeOnce = $("voice-mode-once");
+
 let practice = "";
 const lastBarButton = () => ($("go").hidden ? $("gear") : $("go"));
 const wave = new Wave($("wave"));
 closeReply.append(draw("close"));
-$("go").append(draw("mic"));
+$("go").append(draw("send"));
 $("stop").append(draw("stop"));
+
+const sendSky = (channel, ...args) => {
+  if (typeof sky?.send === "function") sky.send(channel, ...args);
+};
+
+// SmartDive Universe Dock state
+let assistantName = "SmartDive",
+  drawerOpen = false,
+  driving = false,
+  smartdiveVoiceLive = false,
+  smartdiveVoiceState = "standby",
+  smartdiveVoiceMode = "one_shot",
+  audioLevel = 0,
+  statusText = "",
+  dragState = null,
+  suppressOrbClickUntil = 0;
+const DRAG_THRESHOLD = 4;
 
 let prefs,
   lesson,
@@ -36,41 +71,38 @@ const video = document.createElement("video");
 video.muted = true;
 
 // The window is transparent, so it must never be larger than what is drawn.
-// Grow it before the bar grows and shrink it after, or the edges are cut off.
-let size = { width: 240, height: 42 },
+// Grow it before the dock expands and shrink it after, or the edges are cut off.
+let size = { width: 128, height: 76 },
   shrink;
-const measure = document.createElement("canvas").getContext("2d");
 function wantedWidth() {
-  if (!$("sheet").hidden || !$("settings").hidden) return 352;
-  // Pointing at the bar shows Settings in the field's room. Growing from the
-  // center would move the microphone out from under the pointer.
-  if (mode === "idle" && (!hint || input.value)) return input.value ? 320 : 240;
-  if (mode === "listening" && !said) return 190;
-  const style = getComputedStyle(input);
-  measure.font = style.font || style.fontSize + " sans-serif";
-  const extra = { listening: 180, paused: 88 + $("carry").offsetWidth };
-  return Math.min(
-    400,
-    Math.max(
-      220,
-      Math.ceil(measure.measureText(said || hint).width) + (extra[mode] || 118),
-    ),
-  );
+  if (
+    !$("sheet").hidden ||
+    !$("settings").hidden ||
+    (apiKeySheet && !apiKeySheet.hidden)
+  )
+    return 352;
+  if (voiceModeSheet && !voiceModeSheet.hidden) return 300;
+  if (drawerOpen || mode !== "idle" || voice || busy || lesson) return 380;
+  return 128;
 }
 function resize(width, height) {
   if (width === size.width && height === size.height) return;
   size = { width, height };
-  sky.send("resize", width, height);
+  sendSky("resize", width, height);
 }
 function fit() {
   setRoom();
   const width = wantedWidth();
   panel.style.width = width + "px";
-  const height = panel.offsetHeight;
-  if (!height) return;
+  const measured = panel.offsetHeight;
+  if (!measured) return;
+  const height = paged ? measured : Math.max(76, measured);
   resize(Math.max(width, size.width), Math.max(height, size.height));
   clearTimeout(shrink);
-  shrink = setTimeout(() => resize(width, panel.offsetHeight || height), 430);
+  shrink = setTimeout(() => {
+    const nextHeight = panel.offsetHeight || height;
+    resize(width, paged ? nextHeight : Math.max(76, nextHeight));
+  }, 300);
 }
 new ResizeObserver(fit).observe(panel);
 // Moving to a shorter display can leave the panel itself unchanged. Fit
@@ -85,6 +117,311 @@ screen.addEventListener?.("change", fit);
 function announce(text) {
   if ($("live").textContent !== text) $("live").textContent = text;
 }
+function updateUniverseTooltip() {
+  if (!universeBtn) return;
+  if (statusText) {
+    universeBtn.title = `${assistantName}: ${statusText} · Click to type · Drag to move`;
+  } else if (driving) {
+    universeBtn.title = `${assistantName} driving · Click to type · Drag to move`;
+  } else {
+    universeBtn.title = `Click to type · Drag to move ${assistantName}`;
+  }
+}
+function updateStatusPill() {
+  if (!statusPill) return;
+  const visible =
+    drawerOpen && !!statusText && !input.value.trim() && mode === "idle";
+  statusPill.hidden = !visible;
+  if (visible) {
+    statusPill.textContent = statusText;
+    statusPill.title = statusText;
+  }
+}
+function setDriving(next) {
+  driving = Boolean(next);
+  panel.classList.toggle("driving", driving);
+  if (dockPointer) dockPointer.dataset.state = driving ? "driving" : "docked";
+  updateUniverseTooltip();
+}
+function setAudioLevel(level) {
+  const numeric = Number(level);
+  audioLevel = Number.isFinite(numeric)
+    ? Math.max(0, Math.min(1, numeric))
+    : 0;
+  const value = audioLevel.toFixed(3);
+  panel.style.setProperty("--audio-level", value);
+  micBtn?.style.setProperty("--audio-level", value);
+}
+function setSmartDiveVoice(live, state, modeName) {
+  const normalizedState =
+    typeof state === "string" && state.trim()
+      ? state.trim().toLowerCase()
+      : "";
+  const isLive =
+    typeof live === "boolean"
+      ? live
+      : ["live", "listening", "speaking"].includes(normalizedState);
+  const displayState =
+    normalizedState === "idle"
+      ? "standby"
+      : normalizedState || (isLive ? "live" : "standby");
+  if (modeName === "conversation" || modeName === "one_shot") {
+    smartdiveVoiceMode = modeName;
+  }
+  smartdiveVoiceLive = isLive;
+  smartdiveVoiceState = displayState;
+  panel.classList.toggle("voice-live", smartdiveVoiceLive);
+  panel.classList.toggle(
+    "voice-conversation",
+    smartdiveVoiceLive && smartdiveVoiceMode === "conversation",
+  );
+  if (micBtn) {
+    micBtn.classList.toggle("voice-live", smartdiveVoiceLive);
+    micBtn.setAttribute("aria-pressed", String(smartdiveVoiceLive));
+    const modeLabel =
+      smartdiveVoiceMode === "conversation"
+        ? "Conversation Mode"
+        : "One-Time Entry";
+    const label = smartdiveVoiceLive
+      ? `Stop ${modeLabel} (${smartdiveVoiceState})`
+      : "Choose Voice Mode (Conversation or One-Time Entry)";
+    micBtn.title = label;
+    micBtn.setAttribute("aria-label", label);
+  }
+  if (!smartdiveVoiceLive) setAudioLevel(0);
+  wait();
+  updateUniverseTooltip();
+}
+function setSmartDiveStatus(text) {
+  statusText = typeof text === "string" ? text.trim() : "";
+  if (statusText) announce(statusText);
+  updateStatusPill();
+  updateUniverseTooltip();
+}
+function openVoiceModePicker() {
+  if (!voiceModeSheet) return;
+  if (drawerOpen) closeDrawer();
+  voiceModeSheet.hidden = false;
+  refresh();
+}
+function closeVoiceModePicker() {
+  if (!voiceModeSheet || voiceModeSheet.hidden) return;
+  voiceModeSheet.hidden = true;
+  refresh();
+}
+function startVoiceWithMode(selectedMode) {
+  const normalized =
+    selectedMode === "conversation" ? "conversation" : "one_shot";
+  closeVoiceModePicker();
+  if (drawerOpen) closeDrawer();
+  if (voice || starting === version) stopListening();
+  sendSky("smartdiveVoiceToggle", true, normalized);
+  setSmartDiveVoice(true, "listening", normalized);
+}
+if (voiceModeConvo) {
+  voiceModeConvo.onclick = () => startVoiceWithMode("conversation");
+}
+if (voiceModeOnce) {
+  voiceModeOnce.onclick = () => startVoiceWithMode("one_shot");
+}
+
+function openDrawer() {
+  closeVoiceModePicker();
+  drawerOpen = true;
+  sendSky("smartdiveVoicePause");
+  if (smartdiveVoiceLive) setSmartDiveVoice(false, "paused");
+  if (voice || starting === version) stopListening();
+  refresh();
+  requestAnimationFrame(() => input.focus());
+}
+function closeDrawer() {
+  if (!drawerOpen) return;
+  drawerOpen = false;
+  if (document.activeElement === input) input.blur();
+  refresh();
+}
+function openApiKeyPrompt() {
+  if (!apiKeySheet) return;
+  if (apiKeyError) {
+    apiKeyError.hidden = true;
+    apiKeyError.textContent = "";
+  }
+  apiKeySheet.hidden = false;
+  refresh();
+  requestAnimationFrame(() => apiKeyInput?.focus());
+}
+function closeApiKeyPrompt() {
+  if (!apiKeySheet || apiKeySheet.hidden) return;
+  apiKeySheet.hidden = true;
+  if (apiKeyInput) {
+    apiKeyInput.value = "";
+    apiKeyInput.type = "password";
+  }
+  if (apiKeyToggle) apiKeyToggle.textContent = "Show";
+  if (apiKeyError) {
+    apiKeyError.hidden = true;
+    apiKeyError.textContent = "";
+  }
+  refresh();
+}
+if (apiKeyToggle && apiKeyInput) {
+  apiKeyToggle.onclick = () => {
+    const showing = apiKeyInput.type === "text";
+    apiKeyInput.type = showing ? "password" : "text";
+    apiKeyToggle.textContent = showing ? "Show" : "Hide";
+    apiKeyInput.focus();
+  };
+}
+if (apiKeyLater) {
+  apiKeyLater.onclick = () => closeApiKeyPrompt();
+}
+if (apiKeyLink) {
+  apiKeyLink.onclick = () =>
+    sky?.invoke?.("openLink", "https://aistudio.google.com/apikey")?.catch?.(() => {});
+}
+if (apiKeyForm && apiKeyInput) {
+  apiKeyForm.onsubmit = async (e) => {
+    e.preventDefault();
+    const raw = apiKeyInput.value.trim();
+    if (!raw) {
+      if (apiKeyError) {
+        apiKeyError.textContent = "Please paste your Google Gemini API key.";
+        apiKeyError.hidden = false;
+      }
+      apiKeyInput.focus();
+      return;
+    }
+    if (apiKeyError) {
+      apiKeyError.hidden = true;
+      apiKeyError.textContent = "";
+    }
+    if (apiKeySave) apiKeySave.disabled = true;
+    try {
+      await sky.invoke("smartdiveSaveApiKey", raw);
+      closeApiKeyPrompt();
+    } catch (err) {
+      if (apiKeyError) {
+        apiKeyError.textContent =
+          err?.message || "Could not save API key. Check the key and try again.";
+        apiKeyError.hidden = false;
+      }
+    } finally {
+      if (apiKeySave) apiKeySave.disabled = false;
+    }
+  };
+}
+
+function toggleDrawer() {
+  if (drawerOpen) closeDrawer();
+  else openDrawer();
+}
+
+// Pointer-event click-vs-drag with 4px movement threshold (no CSS app-region drag)
+function bindDockDrag(target, { isOrb = false, ignoreSelector = "" } = {}) {
+  if (!target) return;
+  target.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    if (ignoreSelector && e.target.closest?.(ignoreSelector)) return;
+    dragState = {
+      pointerId: e.pointerId,
+      target,
+      startX: e.screenX,
+      startY: e.screenY,
+      lastX: e.screenX,
+      lastY: e.screenY,
+      dragging: false,
+      isOrb,
+    };
+    try {
+      target.setPointerCapture?.(e.pointerId);
+    } catch {
+      // Ignore capture errors on synthetic events.
+    }
+  });
+  target.addEventListener("pointermove", (e) => {
+    if (
+      !dragState ||
+      dragState.target !== target ||
+      e.pointerId !== dragState.pointerId
+    )
+      return;
+    const distance = Math.hypot(
+      e.screenX - dragState.startX,
+      e.screenY - dragState.startY,
+    );
+    if (!dragState.dragging && distance >= DRAG_THRESHOLD) {
+      dragState.dragging = true;
+      panel.classList.add("dragging");
+    }
+    if (dragState.dragging) {
+      const dx = Math.round(e.screenX - dragState.lastX);
+      const dy = Math.round(e.screenY - dragState.lastY);
+      if (dx || dy) {
+        sendSky("dockDrag", dx, dy);
+        dragState.lastX += dx;
+        dragState.lastY += dy;
+      }
+    }
+  });
+  const finishDrag = (e, cancelled) => {
+    if (
+      !dragState ||
+      dragState.target !== target ||
+      e.pointerId !== dragState.pointerId
+    )
+      return;
+    const { dragging, isOrb: clickedOrb } = dragState;
+    try {
+      target.releasePointerCapture?.(e.pointerId);
+    } catch {
+      // Ignore release errors if pointer was already released.
+    }
+    panel.classList.remove("dragging");
+    dragState = null;
+    if (cancelled) return;
+    if (dragging) {
+      suppressOrbClickUntil = performance.now() + 250;
+    } else if (clickedOrb) {
+      suppressOrbClickUntil = performance.now() + 250;
+      toggleDrawer();
+    }
+  };
+  target.addEventListener("pointerup", (e) => finishDrag(e, false));
+  target.addEventListener("pointercancel", (e) => finishDrag(e, true));
+}
+
+bindDockDrag(universeBtn, { isOrb: true });
+bindDockDrag(dockCluster, {
+  isOrb: false,
+  ignoreSelector: "#universe-btn, #mic-btn",
+});
+
+// Keyboard activation (Enter/Space) on Universe Orb still triggers click
+universeBtn?.addEventListener("click", (e) => {
+  if (performance.now() < suppressOrbClickUntil) {
+    e.preventDefault();
+    return;
+  }
+  toggleDrawer();
+});
+
+// Adjacent Mic Button: 1-click stop when live; opens Conversation / One-Time picker when idle
+micBtn?.addEventListener("click", () => {
+  if (drawerOpen) closeDrawer();
+  if (voice || starting === version) stopListening();
+  if (smartdiveVoiceLive) {
+    closeVoiceModePicker();
+    sendSky("smartdiveVoiceToggle", false);
+    setSmartDiveVoice(false, "standby");
+    return;
+  }
+  if (voiceModeSheet && !voiceModeSheet.hidden) {
+    closeVoiceModePicker();
+  } else {
+    openVoiceModePicker();
+  }
+});
+
 // Stop and the wave stay in sight while the microphone is on.
 function setPaged(open) {
   paged = open;
@@ -96,12 +433,22 @@ function refresh() {
   const running =
     voice || busy || ["listening", "working", "waiting"].includes(mode);
   const recording = mode === "recording";
+  const hasPanel = !$("sheet").hidden || !$("settings").hidden;
+  const showDrawer =
+    drawerOpen || hasPanel || !idle || running || recording || !!lesson;
+
+  panel.classList.toggle("has-panel", hasPanel);
+  panel.classList.toggle("drawer-open", showDrawer);
   panel.classList.toggle(
     "wide",
-    idle && (over || typed || !$("settings").hidden),
+    idle && (over || typed || !$("settings").hidden || drawerOpen),
   );
   panel.classList.toggle("listening", mode === "listening");
   panel.classList.toggle("heard", mode === "listening" && !!said);
+
+  if (drawer) drawer.hidden = !showDrawer;
+  universeBtn?.setAttribute("aria-expanded", String(drawerOpen));
+
   // An input method such as Korean only works in a field that has the
   // keyboard. While typing is possible the field is there, only unseen.
   const unseen = !idle && typable();
@@ -115,7 +462,9 @@ function refresh() {
       : tr("Learning · {count}/8", { count: lesson.count })
     : hasReply
       ? tr("Ask a follow-up…")
-      : hint || (prefs?.oneWindow ? tr("One window only") : tr("Ask Opensky…"));
+      : hint ||
+        (prefs?.oneWindow ? tr("One window only") : `Ask ${assistantName}…`);
+  input.setAttribute("aria-label", `Ask ${assistantName}`);
   closeReply.hidden = !!lesson || !hasReply || !idle || running;
   closeReply.title = tr("Close");
   closeReply.setAttribute("aria-label", closeReply.title);
@@ -134,24 +483,22 @@ function refresh() {
   $("mark").hidden = !["working", "done"].includes(mode);
   $("mark").className = "st " + (mode === "done" ? "ok" : "go");
   $("stop").hidden = !(running || recording || lesson);
-  // Typing works without a microphone. The button then sends what's written.
-  const voiceOff =
-    !!lesson || prefs?.oneWindow || prefs?.wayland || prefs?.voice === false;
+  // In the SmartDive drawer, #mic-btn handles voice, so #go appears as Send when typing.
   $("go").hidden =
-    running || recording || ["paused", "done"].includes(mode)
-      ? true
-      : voiceOff && !typed;
+    running || recording || ["paused", "done"].includes(mode) || !typed;
   $("go").classList.toggle("mic", !typed);
   $("go").classList.toggle("stop", typed);
   $("go").replaceChildren(draw(typed ? "send" : "mic"));
   $("go").title = tr(typed ? "Send" : "Start listening");
   $("go").setAttribute("aria-label", $("go").title);
+  updateStatusPill();
   if (mode === "listening") wave.start();
   else wave.stop();
   wait();
   // The button that had the keyboard may just have gone.
   const at = document.activeElement;
   if (
+    showDrawer &&
     (unseen || (idle && back && !open)) &&
     (!at || at === document.body || at.closest("[hidden]"))
   )
@@ -394,6 +741,10 @@ panel.onmouseleave = () => {
 };
 input.oninput = () => {
   typing();
+  if (smartdiveVoiceLive) {
+    sendSky("smartdiveVoicePause");
+    setSmartDiveVoice(false, "paused");
+  }
   refresh();
   if (!lesson && !prefs?.wayland && input.value.length === 1) sky.send("warm");
 };
@@ -469,7 +820,14 @@ let ear = null,
 function wait() {
   if (starting === version) return;
   if (!prefs?.waits) earless = false;
-  if (prefs?.waits && !voice && !busy && !lesson && !earless) {
+  if (
+    prefs?.waits &&
+    !voice &&
+    !smartdiveVoiceLive &&
+    !busy &&
+    !lesson &&
+    !earless
+  ) {
     if (!ear) openEar();
   } else closeEar();
 }
@@ -566,7 +924,9 @@ async function startVoice(automatic, trialId) {
       audioReady = true;
       refresh();
     }
-    wave.set(loudness(data));
+    const level = loudness(data);
+    wave.set(level);
+    setAudioLevel(level);
     sky.send("audio", data);
   }
   await readBlocks(context, stream, {
@@ -587,20 +947,22 @@ async function startVoice(automatic, trialId) {
 }
 $("command").onsubmit = async (e) => {
   e.preventDefault();
-  if (input.value.trim()) {
+  const text = input.value.trim();
+  if (text) {
     clearTimeout(startErrorTimer);
     closeSheet();
     // Keep a rejected edit in place. Only the main process can end review.
-    if (lesson?.editor) sky.send("command", input.value, lesson.editor);
-    else {
-      sky.send("command", input.value);
+    if (lesson?.editor) {
+      sky.send("command", input.value, lesson.editor);
+    } else {
+      sendSky("smartdiveCommand", text);
       input.value = "";
+      closeDrawer();
     }
     refresh();
   } else if (carryOn) carryOn.onclick();
   else if (lesson || prefs?.wayland || prefs?.voice === false) return;
   else if (voice) sky.send("stop");
-  else await beginVoice();
 };
 // A second press while voice is still connecting would open another
 // microphone that Stop never releases.
@@ -635,14 +997,15 @@ async function listenOnOpen() {
   if (!opened || !settled) return;
   opened = false;
   if (
+    smartdiveVoiceLive ||
     lesson ||
-    prefs.oneWindow ||
-    !prefs.onboarded ||
-    !prefs.configured ||
-    !prefs.autoListen
+    prefs?.oneWindow ||
+    !prefs?.onboarded ||
+    !prefs?.configured ||
+    !prefs?.autoListen
   )
     return;
-  if (!["ready", "test"].includes(prefs.permissions.mic)) return;
+  if (!["ready", "test"].includes(prefs.permissions?.mic)) return;
   if (voice || busy || mode !== "idle" || input.value) return;
   if (!$("settings").hidden || !$("sheet").hidden) return;
   waiting = true;
@@ -669,6 +1032,7 @@ function typing() {
 }
 // A key pressed anywhere else in the bar, such as on Stop.
 function typeInstead(e) {
+  if (e.target?.closest?.("#api-key-sheet, #voice-mode-sheet")) return;
   if (e.target === input || !typable()) return;
   if (e.metaKey || e.ctrlKey || e.altKey || [...e.key].length !== 1) return;
   if (e.key === " " && e.target.closest?.("button")) return;
@@ -690,7 +1054,10 @@ closeReply.onclick = () => {
   refresh();
   sky.send("hide");
 };
-$("stop").onclick = () => sky.send("stop");
+$("stop").onclick = () => {
+  sendSky("smartdiveStop");
+  sky.send("stop");
+};
 $("carry").onclick = () => sky.send("next", "carry");
 document.onkeydown = (e) => {
   if (e.isComposing) return;
@@ -728,7 +1095,10 @@ document.onkeydown = (e) => {
     return sky.send("next", e.shiftKey ? "practice:last" : "practice");
   }
   if (e.key !== "Escape") return typeInstead(e);
-  if (!$("settings").hidden) settingsBack();
+  e.preventDefault();
+  if (voiceModeSheet && !voiceModeSheet.hidden) closeVoiceModePicker();
+  else if (apiKeySheet && !apiKeySheet.hidden) closeApiKeyPrompt();
+  else if (!$("settings").hidden) settingsBack();
   else if (lesson) sky.send("stop");
   else if (!$("sheet").hidden) {
     const { kind } = $("sheet").dataset;
@@ -737,7 +1107,20 @@ document.onkeydown = (e) => {
     if (kind === "offer" && closing) sky.send("next", closing);
     closeSheet();
     refresh();
-  } else sky.send("hide");
+  } else {
+    let handled = false;
+    if (drawerOpen) {
+      closeDrawer();
+      handled = true;
+    }
+    if (driving || smartdiveVoiceLive || voice || busy) {
+      sendSky("smartdiveStop");
+      if (voice || busy) sky.send("stop");
+      if (smartdiveVoiceLive) setSmartDiveVoice(false, "standby");
+      handled = true;
+    }
+    if (!handled) sky.send("hide");
+  }
 };
 const screenCancelled = Error("Cancelled");
 const refused =
@@ -949,159 +1332,243 @@ function record(seconds) {
   announce(said);
   recordTimer = setInterval(tick, 500);
 }
-sky.on("ui", async (name, data) => {
-  switch (name) {
-    case "prefs":
-      applyPrefs(data);
+
+// SmartDive IPC handler
+function handleSmartDiveEvent(msg) {
+  if (!msg || typeof msg !== "object") return;
+  switch (msg.type) {
+    case "pointerState":
+      setDriving(msg.driving);
       break;
-    case "open":
-      openSettings(data);
+    case "voiceState":
+      setSmartDiveVoice(msg.live, msg.state, msg.mode);
       break;
-    case "practice":
-      if (!data) {
-        if ($("live").textContent === practice) announce("");
-        input.removeAttribute("aria-description");
-        practice = "";
-        break;
-      }
-      practice = [
-        data.title,
-        data.text,
-        tr("Press Shift+Tab for {button}.", { button: data.button }),
-      ].join(" ");
-      input.setAttribute("aria-description", practice);
-      announce(practice);
-      break;
-    case "focus":
-      if ($("settings").hidden)
-        (practice && data === "last" ? lastBarButton() : input).focus();
-      break;
-    case "opened":
-      // Opening the bar again starts something new.
-      if (mode === "paused") show("idle");
-      opened = true;
-      listenOnOpen();
-      break;
-    case "draft":
-      input.value = data;
-      refresh();
-      break;
-    case "lesson":
-      if (!data) {
-        if (lesson?.editor) input.value = "";
-        if ($("sheet").dataset.kind === "reply") closeSheet();
-      }
-      lesson = data;
-      if (lesson?.editor) {
-        input.value = lesson.draft;
-        input.focus();
-      }
-      refresh();
-      break;
-    case "listen":
-      if (!voice) beginVoice(false, data);
-      // Carry on can arrive before the first transcript, with the mic still on.
-      else if (mode === "paused") show("listening");
-      break;
-    case "again":
-      // A problem ended listening. Somebody who types has no need for it.
-      if (!voice && !input.value && $("settings").hidden) beginVoice("again");
-      break;
-    case "press":
-      // Somebody said the name of a button.
-      if (mode === "paused") $("carry").onclick();
-      else {
-        named = true;
-        buttons[data]?.onclick();
-        named = false;
-      }
-      break;
-    case "pages":
-      closeSheet();
-      openSettings(data, true);
-      break;
-    case "say":
-      say(data);
-      break;
-    case "review":
-      // The question has its own window, right on top of the bar.
-      if (data) show("waiting", tr("Waiting for you"));
-      else if (mode === "waiting") show(voice ? "listening" : "working");
+    case "audioLevel":
+      setAudioLevel(msg.level);
       break;
     case "status":
-      clearTimeout(startErrorTimer);
-      if (mode === "waiting" || mode === "recording") break;
-      if (voice) waiting = false;
-      show("working", data);
+      setSmartDiveStatus(msg.text ?? msg.message ?? msg.status ?? "");
       break;
-    case "listening":
-      if (voice) show("listening");
+    case "transcript":
+      setSmartDiveStatus(msg.text ?? msg.transcript ?? "");
       break;
-    case "answering": {
-      clearTimeout(startErrorTimer);
-      // A reply that is still being written.
-      mode = "working";
-      said = tr("Answering");
-      showReply(data);
+    case "apiKeyRequired":
+      if (msg.required) openApiKeyPrompt();
+      else closeApiKeyPrompt();
       break;
-    }
-    case "partial":
-      if (mode === "listening") {
-        waiting = false;
-        said = data;
+    case "config":
+      if (typeof msg.assistantName === "string" && msg.assistantName.trim()) {
+        assistantName = msg.assistantName.trim();
+        updateUniverseTooltip();
         refresh();
       }
       break;
-    case "record":
-      record(data);
-      break;
-    case "end":
-      finish(data);
-      break;
-    case "busy":
-      busy = data;
-      if (!busy && ["working", "recording", "waiting"].includes(mode))
-        show(voice ? "listening" : "idle");
-      refresh();
-      break;
-    case "offer":
-      // Nothing to offer any more, for example after a rejected update.
-      if (!data && $("sheet").dataset.kind === "offer") closeSheet();
-      offer(data ?? null);
-      break;
-    case "update":
-      // Progress stays where it is. Closing it doesn't stop the download.
-      if ($("sheet").dataset.kind === "update")
-        $("sheet").querySelector(".prog i").style.width = data.percent + "%";
-      else if (!data.percent) {
-        notice({ ...data, progress: 0 });
-        $("sheet").dataset.kind = "update";
-      }
-      break;
-    case "reset":
-      reset();
-      break;
-    case "release":
-      // A previous task can finish while the microphone is opening.
-      releaseDisplay();
-      break;
-    case "cancel":
-      captureEpoch++;
-      pendingFrame?.finish();
-      // Keep a ready stream for this voice session. A pending open belongs
-      // to the cancelled command and must not hold up its replacement.
-      if (opening) releaseDisplay();
-      else if (recorder?.state === "recording") recorder.stop();
-      break;
-    case "media":
-      try {
-        sky.send(
-          "result",
-          data.id,
-          await media(data.kind, data.arg, data.fresh, data.windowOnly),
-        );
-      } catch (e) {
-        sky.send("result", data.id, null, e.message);
-      }
   }
-});
+}
+
+if (typeof sky?.on === "function") {
+  sky.on("smartdive", handleSmartDiveEvent);
+
+  sky.on("ui", async (name, data) => {
+    switch (name) {
+      case "prefs":
+        applyPrefs(data);
+        break;
+      case "open":
+        openSettings(data);
+        break;
+      case "practice":
+        if (!data) {
+          if ($("live").textContent === practice) announce("");
+          input.removeAttribute("aria-description");
+          practice = "";
+          break;
+        }
+        practice = [
+          data.title,
+          data.text,
+          tr("Press Shift+Tab for {button}.", { button: data.button }),
+        ].join(" ");
+        input.setAttribute("aria-description", practice);
+        announce(practice);
+        break;
+      case "focus":
+        if ($("settings").hidden && drawerOpen)
+          (practice && data === "last" ? lastBarButton() : input).focus();
+        break;
+      case "opened":
+        // Opening the bar again starts something new.
+        if (mode === "paused") show("idle");
+        opened = true;
+        listenOnOpen();
+        break;
+      case "draft":
+        drawerOpen = true;
+        input.value = data;
+        refresh();
+        break;
+      case "lesson":
+        if (!data) {
+          if (lesson?.editor) input.value = "";
+          if ($("sheet").dataset.kind === "reply") closeSheet();
+        }
+        lesson = data;
+        if (lesson?.editor) {
+          drawerOpen = true;
+          input.value = lesson.draft;
+          input.focus();
+        }
+        refresh();
+        break;
+      case "listen":
+        if (!voice) beginVoice(false, data);
+        // Carry on can arrive before the first transcript, with the mic still on.
+        else if (mode === "paused") show("listening");
+        break;
+      case "again":
+        // A problem ended listening. Somebody who types has no need for it.
+        if (!voice && !input.value && $("settings").hidden) beginVoice("again");
+        break;
+      case "press":
+        // Somebody said the name of a button.
+        if (mode === "paused") $("carry").onclick();
+        else {
+          named = true;
+          buttons[data]?.onclick();
+          named = false;
+        }
+        break;
+      case "pages":
+        closeSheet();
+        openSettings(data, true);
+        break;
+      case "say":
+        say(data);
+        break;
+      case "review":
+        // The question has its own window, right on top of the bar.
+        if (data) show("waiting", tr("Waiting for you"));
+        else if (mode === "waiting") show(voice ? "listening" : "working");
+        break;
+      case "status":
+        clearTimeout(startErrorTimer);
+        if (mode === "waiting" || mode === "recording") break;
+        if (voice) waiting = false;
+        show("working", data);
+        break;
+      case "listening":
+        if (voice) show("listening");
+        break;
+      case "answering": {
+        clearTimeout(startErrorTimer);
+        // A reply that is still being written.
+        mode = "working";
+        said = tr("Answering");
+        showReply(data);
+        break;
+      }
+      case "partial":
+        if (mode === "listening") {
+          waiting = false;
+          said = data;
+          refresh();
+        }
+        break;
+      case "record":
+        record(data);
+        break;
+      case "end":
+        finish(data);
+        break;
+      case "busy":
+        busy = data;
+        if (!busy && ["working", "recording", "waiting"].includes(mode))
+          show(voice ? "listening" : "idle");
+        refresh();
+        break;
+      case "offer":
+        // Nothing to offer any more, for example after a rejected update.
+        if (!data && $("sheet").dataset.kind === "offer") closeSheet();
+        offer(data ?? null);
+        break;
+      case "update":
+        // Progress stays where it is. Closing it doesn't stop the download.
+        if ($("sheet").dataset.kind === "update")
+          $("sheet").querySelector(".prog i").style.width = data.percent + "%";
+        else if (!data.percent) {
+          notice({ ...data, progress: 0 });
+          $("sheet").dataset.kind = "update";
+        }
+        break;
+      case "reset":
+        reset();
+        break;
+      case "release":
+        // A previous task can finish while the microphone is opening.
+        releaseDisplay();
+        break;
+      case "cancel":
+        captureEpoch++;
+        pendingFrame?.finish();
+        // Keep a ready stream for this voice session. A pending open belongs
+        // to the cancelled command and must not hold up its replacement.
+        if (opening) releaseDisplay();
+        else if (recorder?.state === "recording") recorder.stop();
+        break;
+      case "media":
+        try {
+          sky.send(
+            "result",
+            data.id,
+            await media(data.kind, data.arg, data.fresh, data.windowOnly),
+          );
+        } catch (e) {
+          sky.send("result", data.id, null, e.message);
+        }
+    }
+  });
+}
+
+// Hydrate initial SmartDive dock state safely on startup
+if (typeof sky?.invoke === "function") {
+  Promise.resolve(sky.invoke("smartdiveState"))
+    .then((state) => {
+      if (!state || typeof state !== "object") return;
+      if (state.assistantName)
+        handleSmartDiveEvent({
+          type: "config",
+          assistantName: state.assistantName,
+        });
+      if ("driving" in state)
+        handleSmartDiveEvent({
+          type: "pointerState",
+          driving: state.driving,
+        });
+      if ("voiceLive" in state || "live" in state || "voiceState" in state)
+        handleSmartDiveEvent({
+          type: "voiceState",
+          live:
+            typeof state.voiceLive === "boolean"
+              ? state.voiceLive
+              : typeof state.live === "boolean"
+                ? state.live
+                : undefined,
+          state: state.voiceState,
+          mode: state.voiceMode,
+        });
+      if ("audioLevel" in state)
+        handleSmartDiveEvent({
+          type: "audioLevel",
+          level: state.audioLevel,
+        });
+      if (state.status)
+        handleSmartDiveEvent({ type: "status", text: state.status });
+      if (state.hasApiKey === false)
+        handleSmartDiveEvent({ type: "apiKeyRequired", required: true });
+    })
+    .catch(() => {});
+}
+
+// Ensure initial compact dock state renders cleanly
+updateUniverseTooltip();
+refresh();
